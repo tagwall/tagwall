@@ -67,6 +67,50 @@ for (const p of all) {
 // same component under the canvas.
 const homeTitle = template.match(/<title>([\s\S]*?)<\/title>/)?.[1] ?? 'tagwall'
 const homeDesc = template.match(/<meta name="description" content="([^"]*)"/)?.[1] ?? ''
+const env = loadEnv('production', WEB, 'VITE_')
+
+// Brand markup (schema.org JSON-LD) on the home page, so Google ties the name
+// "tagwall" to this site and its official profiles. Search Console in Nov 2026
+// had tagwall.io around 8th for its own name. Official site only: a mirror
+// must not claim tagwall's profiles, so it gets none of this.
+const OFFICIAL_SITE = 'https://tagwall.io'
+const officialProfiles = [
+  env.VITE_TAGWALL_TWITTER_URL,
+  'https://github.com/tagwall',
+  'https://dev.to/tagwall',
+  'https://www.reddit.com/user/tagwall_io',
+  env.VITE_TAGWALL_TELEGRAM_URL,
+].filter(Boolean)
+const unescapeHtml = (s) =>
+  String(s).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+function brandJsonLd(description) {
+  if (SITE !== OFFICIAL_SITE) return ''
+  const data = {
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': 'WebSite',
+        '@id': `${SITE}/#website`,
+        name: 'tagwall',
+        alternateName: ['tagwall.io', 'tag wall'],
+        url: `${SITE}/`,
+        description: unescapeHtml(description),
+        publisher: { '@id': `${SITE}/#organization` },
+      },
+      {
+        '@type': 'Organization',
+        '@id': `${SITE}/#organization`,
+        name: 'tagwall',
+        url: `${SITE}/`,
+        logo: `${SITE}/favicon-192.png`,
+        sameAs: officialProfiles,
+      },
+    ],
+  }
+  // "<" escaped so nothing in the data can close the script element early.
+  return `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, '\\u003c')}</script>`
+}
+
 const homeHead = [
   `<link rel="canonical" href="${esc(SITE + '/')}" />`,
   `<meta property="og:type" content="website" />`,
@@ -74,7 +118,10 @@ const homeHead = [
   `<meta property="og:title" content="${homeTitle}" />`,
   `<meta property="og:description" content="${homeDesc}" />`,
   `<meta property="og:url" content="${esc(SITE + '/')}" />`,
-].join('\n    ')
+  brandJsonLd(homeDesc),
+]
+  .filter(Boolean)
+  .join('\n    ')
 const home = template
   .replace(/(<meta name="description"[^>]*>)/, (m) => `${m}\n    ${homeHead}`)
   .replace('<div id="root"></div>', () => `<div id="root">${homeIntroHtml()}</div>`)
@@ -125,7 +172,6 @@ writeFileSync(
 
 // llms.txt (llmstxt.org): plain facts for AI assistants, built from the same
 // sources as the pages so it can't drift from them.
-const env = loadEnv('production', WEB, 'VITE_')
 const chainList = `${homeChains.slice(0, -1).join(', ')} and ${homeChains[homeChains.length - 1]}`
 const llms = [
   '# tagwall',
