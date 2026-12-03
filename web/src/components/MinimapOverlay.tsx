@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 
 import type { PaintedRegion } from '../hooks/usePaintedRegions'
+import { MAX_ZOOM } from '../lib/zoom'
 import { Minimap } from './Minimap'
 
 interface Props {
@@ -369,7 +370,7 @@ export function MinimapOverlay({
           type="button"
           className="minimap-overlay-btn"
           onClick={buttonClick(onZoomIn)}
-          disabled={!onZoomIn || zoom >= 8}
+          disabled={!onZoomIn || zoom >= MAX_ZOOM}
           title="Zoom in"
           aria-label="Zoom in"
         >

@@ -1,7 +1,7 @@
 import type { Address, PublicClient } from 'viem'
 
 import { canvasAbi } from '../contracts/canvas'
-import type { PaintChunk } from './chunkDraft'
+import { isTransparent, opaqueRuns, type PaintChunk } from './chunkDraft'
 
 /**
  * Per-chunk funding logic for multi-transaction paints.
@@ -35,42 +35,76 @@ export interface ChunkFunding {
  * approved total intact while giving each chunk a share that matches its real
  * cost at submit time.
  *
- * Falls back to pixel-count weights (correct on a uniformly-priced or fresh
- * region) when there's no public client, only one chunk, or the multicall
- * doesn't fully succeed — never mixing the two scales, which would mis-weight.
+ * Falls back to opaque-pixel-count weights (correct on a uniformly-priced or
+ * fresh region) when there's no public client, only one chunk, or the
+ * multicall doesn't fully succeed, never mixing the two scales, which would
+ * mis-weight.
  */
 export async function chunkCostWeights(
   publicClient: PublicClient | undefined,
   chunks: PaintChunk[],
   canvasAddr: Address,
 ): Promise<bigint[]> {
-  const fallback = chunks.map((c) => BigInt(c.pixels))
+  // Fallback weight: the opaque pixels each chunk will actually be charged
+  // for. Equal to `pixels` for a fully opaque chunk.
+  const fallback = chunks.map((c) => BigInt(opaqueCount(c.colors)))
   if (!publicClient || chunks.length <= 1) return fallback
   try {
+    // A chunk with transparent pixels is priced run by run (only what the
+    // contract charges); a fully opaque one by its whole rectangle. A
+    // hand-drawn tag is mostly transparent, so a rectangle quote would
+    // weight its bands by empty space rather than by what's drawn in them.
+    const rects: { chunk: number; x: number; y: number; w: number; h: number }[] = []
+    chunks.forEach((c, i) => {
+      if (opaqueCount(c.colors) === c.pixels) rects.push({ chunk: i, x: c.x, y: c.y, w: c.w, h: c.h })
+      else for (const r of opaqueRuns(c)) rects.push({ chunk: i, x: r.x, y: r.y, w: r.w, h: 1 })
+    })
+    if (rects.length > MAX_QUOTE_RECTS) return fallback
     const results = (await publicClient.multicall({
-      contracts: chunks.map((c) => ({
+      contracts: rects.map((r) => ({
         address: canvasAddr,
         abi: canvasAbi,
         functionName: 'quote' as const,
-        args: [c.x, c.y, c.w, c.h] as const,
+        args: [r.x, r.y, r.w, r.h] as const,
       })),
       allowFailure: true,
+      batchSize: QUOTE_BATCH_BYTES,
     })) as ReadonlyArray<{ status: 'success' | 'failure'; result?: unknown }>
     // All-or-nothing: a partial result would mix quote-scale weights (~1e13
     // wei) with pixel-count weights (~1e3), collapsing the count-weighted
-    // chunks to a near-zero share. If any chunk quote failed, use the
-    // uniform pixel-count fallback for every chunk.
+    // chunks to a near-zero share. If any quote failed, use the uniform
+    // pixel-count fallback for every chunk.
     if (!results.every((r) => r && r.status === 'success')) return fallback
-    const weights = results.map((r, i) => {
-      const total = (r.result as readonly [bigint, number])[0]
-      // quote() returns >= startingPrice * pixels (always > 0) for a valid
-      // rect; the guard is pure defense against an unexpected 0.
-      return total > 0n ? total : fallback[i]
+    const weights = chunks.map(() => 0n)
+    results.forEach((r, i) => {
+      weights[rects[i].chunk] += (r.result as readonly [bigint, number])[0]
     })
-    return weights
+    // quote() returns >= startingPrice * pixels (always > 0) for a valid
+    // rect; the guard is pure defense against an unexpected 0.
+    return weights.map((w, i) => (w > 0n ? w : fallback[i]))
   } catch {
     return fallback
   }
+}
+
+/**
+ * Upper bound on quote() calls for one weighting pass. A hand-drawn tag is
+ * at most 100 × 100, so real drawings sit far below this; a noisy
+ * transparent photo could exceed it and falls back to pixel counts.
+ */
+const MAX_QUOTE_RECTS = 2_000
+
+/**
+ * viem splits a multicall into eth_calls of this many calldata BYTES
+ * (default 1,024, about 7 quote() calls). 32 KB keeps a few hundred quote
+ * calls in one request.
+ */
+export const QUOTE_BATCH_BYTES = 32_768
+
+function opaqueCount(colors: number[]): number {
+  let n = 0
+  for (const c of colors) if (!isTransparent(c)) n++
+  return n
 }
 
 /**

@@ -6,7 +6,9 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  // node_modules.nosync is the iCloud keep-local copy that node_modules
+  // symlinks to; ESLint only skips the literal node_modules name.
+  globalIgnores(['dist', 'dist-ssr', 'node_modules.nosync']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [

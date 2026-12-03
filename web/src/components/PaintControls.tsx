@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { formatEther, isAddress, getAddress } from 'viem'
 import type { Address } from 'viem'
@@ -15,6 +15,8 @@ import {
   SMALL_BLOCK_PIXEL_LIMIT,
   HYPEREVM_BIG_BLOCKS_DOC_URL,
 } from '../lib/hyperevmBigBlocks'
+import { MAX_ZOOM } from '../lib/zoom'
+import { DrawTools } from './DrawTools'
 import { Minimap } from './Minimap'
 
 // Slippage buffer applied to the quoted cost when building `maxTotalCost`
@@ -144,6 +146,21 @@ interface Props {
   /** Replaces the "0x… address" placeholder on the referrer input for
    *  non-EVM chain families. Absent on EVM chains. */
   referrerPlaceholder?: string
+  /** True while the quote lags the drawing (see useDraftQuote); holds
+   *  the paint button so a just-drawn pixel is never left out. */
+  quoteStale?: boolean
+  /** Drawing pixels by hand (GitLab #4). Absent where the wall has no
+   *  drawing support (Solana view). */
+  draw?: {
+    active: boolean
+    color: number
+    tool: 'pencil' | 'eraser'
+    canUndo: boolean
+    onStart: () => void
+    onColor: (color: number) => void
+    onTool: (tool: 'pencil' | 'eraser') => void
+    onUndo: () => void
+  }
 }
 
 function shortenHash(h: string): string {
@@ -224,6 +241,8 @@ export function PaintControls({
   pickedSpot,
   genesisLeft,
   chainName,
+  quoteStale = false,
+  draw,
 }: Props) {
   const usdRate = useNativeUsdPrice(chainId)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -237,9 +256,13 @@ export function PaintControls({
 
   // Clear the link after a paint lands so it doesn't carry over to the next
   // tag (the image/draft is cleared by the parent; the link lives here).
-  useEffect(() => {
+  // Done while rendering the status change, React's pattern for state that
+  // follows a prop, rather than in an effect that renders a second time.
+  const [seenStatus, setSeenStatus] = useState(submitStatus)
+  if (submitStatus !== seenStatus) {
+    setSeenStatus(submitStatus)
     if (submitStatus === 'success') setLink('')
-  }, [submitStatus])
+  }
 
   function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
@@ -315,8 +338,10 @@ export function PaintControls({
     }
     return n
   }, [draft])
+  // A hand-drawn tag is quoted pixel by pixel already (useDraftQuote), so
+  // its quote is exact and must not be scaled again.
   const effectiveQuoteTotal =
-    quoteTotal !== null && pixelCount > 0 && opaqueCount < pixelCount
+    quoteTotal !== null && draft?.kind !== 'drawn' && pixelCount > 0 && opaqueCount < pixelCount
       ? (quoteTotal * BigInt(opaqueCount)) / BigInt(pixelCount)
       : quoteTotal
 
@@ -325,20 +350,13 @@ export function PaintControls({
 
   // Stable display value: keep the last successful quote on screen during
   // re-fetches so dragging the stamp around doesn't make the price column
-  // visibly collapse to "…" between every reposition. Effect runs post-
-  // render so the ref always trails the most-recent successful render
-  // by one — the next loading render reads it as the prior value.
-  const lastScaledCostRef = useRef<bigint | null>(null)
-  useEffect(() => {
-    if (liveScaledCost !== null) lastScaledCostRef.current = liveScaledCost
-  }, [liveScaledCost])
-  // Reset the cached value when the draft is cleared so we don't show
-  // a stale price for a brand-new upload.
-  useEffect(() => {
-    if (!draft) lastScaledCostRef.current = null
-  }, [draft])
-
-  const scaledCost = liveScaledCost ?? lastScaledCostRef.current
+  // visibly collapse to "…" between every reposition. Cleared with the
+  // draft so a brand-new upload never shows a stale price. Held in state and
+  // updated while rendering (React's pattern for derived state that has to
+  // remember a previous value), not in a ref read during render.
+  const [heldScaledCost, setHeldScaledCost] = useState<bigint | null>(null)
+  const scaledCost = draft ? (liveScaledCost ?? heldScaledCost) : null
+  if (scaledCost !== heldScaledCost) setHeldScaledCost(scaledCost)
 
   const maxTotalCost =
     scaledCost !== null ? (scaledCost * (BPS + SLIPPAGE_BPS)) / BPS : null
@@ -389,6 +407,7 @@ export function PaintControls({
     !draft ||
     quoteTotal === null ||
     quoteLoading ||
+    quoteStale ||
     !linkValid ||
     !referrerValid ||
     submitStatus === 'pending' ||
@@ -446,6 +465,17 @@ export function PaintControls({
       : null
 
   const scaled = draft && (draft.sourceW !== draft.w || draft.sourceH !== draft.h)
+  const drawnDraft = draft?.kind === 'drawn'
+  const drawTools = draw && (
+    <DrawTools
+      color={draw.color}
+      tool={draw.tool}
+      canUndo={draw.canUndo}
+      onColor={draw.onColor}
+      onTool={draw.onTool}
+      onUndo={draw.onUndo}
+    />
+  )
 
   // Step flow for the empty state: 1 until a spot is picked (or the visitor
   // skips), then 2. Dragging a file always shows step 2.
@@ -465,6 +495,20 @@ export function PaintControls({
               and step 2 (the dropzone) opens. The dropzone stays mounted
               while folded so the centred spot card and drag-and-drop can
               still reach its file input. */}
+          {draw?.active ? (
+            <div className="pz peb-image peb-draw">
+              <div className="pz-label peb-zone-label">Draw by hand</div>
+              <p className="peb-draw-hint">
+                Pick a colour, then click or tap pixels on the wall. With a mouse you can hold and drag.
+                Zoom in for detail.
+              </p>
+              {drawTools}
+              <button type="button" className="link-btn peb-flow-skip" onClick={onClear}>
+                or upload an image instead
+              </button>
+              {error && <span className="paint-err peb-err">{error}</span>}
+            </div>
+          ) : (
           <div className="pz peb-image peb-flow">
             <div className={`pz-label peb-zone-label${isDragging ? ' peb-zone-label-active' : ''}`}>
               {isDragging ? 'Drop to upload' : 'Tag the wall'}
@@ -491,6 +535,11 @@ export function PaintControls({
                     <button type="button" className="link-btn peb-flow-skip" onClick={() => setSkipSpot(true)}>
                       or skip and choose an image
                     </button>
+                    {draw && (
+                      <button type="button" className="link-btn peb-flow-skip" onClick={draw.onStart}>
+                        or draw pixels by hand
+                      </button>
+                    )}
                   </div>
                 ) : (
                   pickedSpot && <div className="peb-flow-note">click the wall to change it</div>
@@ -499,7 +548,7 @@ export function PaintControls({
               <li className={`peb-flow-step ${flowStep === 2 ? 'is-current' : ''}`}>
                 <div className="peb-flow-head">
                   <span className="peb-flow-num">2</span>
-                  <span className="peb-flow-title">Choose an image</span>
+                  <span className="peb-flow-title">{draw ? 'Choose an image or draw' : 'Choose an image'}</span>
                 </div>
                 <div className="peb-flow-body" hidden={flowStep !== 2}>
                   <label
@@ -540,6 +589,11 @@ export function PaintControls({
                       onChange={handleFile}
                     />
                   </label>
+                  {draw && (
+                    <button type="button" className="link-btn peb-flow-skip" onClick={draw.onStart}>
+                      or draw pixels by hand
+                    </button>
+                  )}
                 </div>
               </li>
               <li className="peb-flow-step">
@@ -554,6 +608,7 @@ export function PaintControls({
             </ol>
             {error && <span className="paint-err peb-err">{error}</span>}
           </div>
+          )}
 
           {/* Zone 3 — disabled CTA. Hidden in dragging state because the
               canvas itself becomes the drop target; preserve cell padding
@@ -565,9 +620,9 @@ export function PaintControls({
                 className="peb-cta"
                 aria-disabled
                 disabled
-                title="Upload an image first"
+                title={draw?.active ? 'Draw a pixel first' : 'Upload an image first'}
               >
-                Upload to tag
+                {draw?.active ? 'Draw to tag' : 'Upload to tag'}
               </button>
             )}
           </div>
@@ -605,7 +660,7 @@ export function PaintControls({
                   type="button"
                   className="pz-zoom-btn"
                   onClick={onZoomIn}
-                  disabled={!onZoomIn || zoom >= 8}
+                  disabled={!onZoomIn || zoom >= MAX_ZOOM}
                   title="Zoom in (Ctrl+scroll on canvas)"
                   aria-label="Zoom in"
                 >
@@ -644,21 +699,32 @@ export function PaintControls({
               the entire start-over affordance; replacing means clearing
               and re-uploading via the empty-state dropzone. */}
           <div className="pz pz-image">
-            <div className="pz-label">01 · Image</div>
+            <div className="pz-label">{drawnDraft ? '01 · Drawing' : '01 · Image'}</div>
             <div className="pz-image-row">
               <img className="pz-thumb" src={draft.thumbUrl} alt="Current paint preview" />
               <div className="pz-image-meta">
                 <div className="pz-filename" title={draft.name}>{draft.name}</div>
                 <div className="pz-dims">
-                  {scaled
+                  {drawnDraft
+                    ? `${opaqueCount.toLocaleString('en-US')} px in ${draft.w}×${draft.h}`
+                    : scaled
                     ? `${draft.sourceW}×${draft.sourceH} → ${draft.w}×${draft.h} px`
                     : `${draft.w}×${draft.h} px`}
                 </div>
               </div>
-              <button className="pz-clear" onClick={onClear} title="Clear this draft" aria-label="Clear draft">×</button>
+              <button
+                className="pz-clear"
+                onClick={onClear}
+                title={drawnDraft ? 'Clear this drawing' : 'Clear this draft'}
+                aria-label={drawnDraft ? 'Clear drawing' : 'Clear draft'}
+              >
+                ×
+              </button>
             </div>
+            {drawnDraft && drawTools}
             {/* Scale slider lives in Image zone — it's a sizing control,
                 conceptually part of the uploaded image's staging. */}
+            {!drawnDraft && (
             <label className="pz-scale" htmlFor="paint-resize">
               <span className="pz-scale-label">Scale</span>
               <input
@@ -671,6 +737,8 @@ export function PaintControls({
                 className="pz-slider"
               />
             </label>
+            )}
+            {drawnDraft && error && <span className="paint-err">{error}</span>}
           </div>
 
           {/* Zone 2 — Metadata. LINK + REFERRER inline rows with left-label pill. */}
@@ -877,7 +945,7 @@ export function PaintControls({
                   type="button"
                   className="pz-zoom-btn"
                   onClick={onZoomIn}
-                  disabled={!onZoomIn || zoom >= 8}
+                  disabled={!onZoomIn || zoom >= MAX_ZOOM}
                   title="Zoom in (Ctrl+scroll on canvas)"
                   aria-label="Zoom in"
                 >

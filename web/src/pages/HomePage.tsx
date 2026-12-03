@@ -30,7 +30,7 @@ import { usePaintSubmitBatch } from '../hooks/usePaintSubmitBatch'
 import { usePixelInfo } from '../hooks/usePixelInfo'
 import { useWindowDragUpload } from '../hooks/useWindowDragUpload'
 import type { PixelInfo } from '../hooks/usePixelInfo'
-import { useQuote } from '../hooks/useQuote'
+import { useDraftQuote } from '../hooks/useQuote'
 import {
   tilesForRect,
   useTilePixels,
@@ -38,6 +38,7 @@ import {
 } from '../hooks/useTilePixels'
 import { chainPixelCap } from '../lib/chainCaps'
 import { colorToHex } from '../lib/format'
+import { MAX_ZOOM } from '../lib/zoom'
 
 const MAJOR_GRIDLINE_EVERY = 100
 const MINOR_GRIDLINE_EVERY = 50
@@ -50,6 +51,34 @@ const MINOR_GRIDLINE_EVERY = 50
 const MINOR_GRIDLINE_COLOR = '#0b0b10'
 const MAJOR_GRIDLINE_COLOR = '#14141b'
 const HOVER_DEBOUNCE_MS = 200
+// When drawing starts, zoom until a wall pixel is at least this many CSS px.
+const DRAW_PIXEL_CSS_PX = 14
+
+/** Every pixel on the straight line from a to b (Bresenham), so a fast
+ *  mouse stroke leaves no gaps between mousemove samples. */
+function lineCells(a: { x: number; y: number }, b: { x: number; y: number }) {
+  const cells: { x: number; y: number }[] = []
+  let x = a.x
+  let y = a.y
+  const dx = Math.abs(b.x - x)
+  const dy = -Math.abs(b.y - y)
+  const sx = x < b.x ? 1 : -1
+  const sy = y < b.y ? 1 : -1
+  let err = dx + dy
+  for (;;) {
+    cells.push({ x, y })
+    if (x === b.x && y === b.y) return cells
+    const e2 = 2 * err
+    if (e2 >= dy) {
+      err += dy
+      x += sx
+    }
+    if (e2 <= dx) {
+      err += dx
+      y += sy
+    }
+  }
+}
 
 /** Human-readable byte size for the drop-target overlay subline. Mirrors
  *  PaintControls' formatBytes so the two readouts agree. */
@@ -316,7 +345,10 @@ function CanvasView({
     // the current draft at least once.
     setDraftTouched(false)
   }, [draftName])
-  const quote = useQuote(paint.draft)
+  const quote = useDraftQuote(paint.draft)
+  const drawnDraft = paint.draft?.kind === 'drawn'
+  // Last pixel of the mouse stroke in progress, null when not stroking.
+  const strokeRef = useRef<{ x: number; y: number } | null>(null)
   const submit = usePaintSubmitBatch()
   const { isConnected, address: connectedAddress, chainId: walletChainId } = useAccount()
   const isDeployed = useCanvasDeployed() === 'deployed'
@@ -433,7 +465,10 @@ function CanvasView({
   // Use `UNPAINTED_SENTINEL = 0` and encode paint as `color | 0x1000000`.
   const revealedRef = useRef<Uint32Array | null>(null)
 
-  const { data: info, url: linkUrl, isLoading: pixelInfoLoading } = usePixelInfo(debouncedHover)
+  // No per-pixel chain reads while drawing: the tooltip is hidden then.
+  const { data: info, url: linkUrl, isLoading: pixelInfoLoading } = usePixelInfo(
+    paint.drawing ? null : debouncedHover,
+  )
 
   // Viewport-tracked set of tiles that are currently visible (with a small
   // pan buffer). Recomputed on scroll + zoom + window-resize. At zoom=1
@@ -718,6 +753,8 @@ function CanvasView({
         ctx.fillRect(d.x + dx, d.y + dy, 1, 1)
       }
     }
+    // A drawing is shown as drawn; its dashed outline is the CSS box.
+    if (d.kind === 'drawn') return
     // Thin highlight border so the stamp is locatable against a busy canvas.
     ctx.strokeStyle = '#ffffff'
     ctx.lineWidth = 1
@@ -746,7 +783,7 @@ function CanvasView({
     anchor: { fx: number; fy: number }
   } | null {
     const d = paint.draft
-    if (!d || d.w < 10 || d.h < 10) return null
+    if (!d || d.kind === 'drawn' || d.w < 10 || d.h < 10) return null
     const r = 5 // hit radius in canvas pixels (a bit generous vs the 3-px visual)
     const corners = [
       { cx: d.x, cy: d.y, corner: 'tl' as const, anchor: { fx: 1, fy: 1 } },
@@ -772,7 +809,31 @@ function CanvasView({
     return { x, y }
   }
 
+  /** Canvas pixel under the event, or null off the wall. */
+  function eventToCell(e: React.MouseEvent<HTMLCanvasElement>) {
+    const c = eventToCoord(e)
+    if (!c) return null
+    const x = Math.floor(c.x)
+    const y = Math.floor(c.y)
+    if (x < 0 || y < 0 || x >= canvasWidth || y >= canvasHeight) return null
+    return { x, y }
+  }
+
   function onMouseMove(e: React.MouseEvent<HTMLCanvasElement>) {
+    if (paint.drawing) {
+      const cell = eventToCell(e)
+      if (!cell) return
+      setHover(cell)
+      const last = strokeRef.current
+      if (last && (e.buttons & 1) === 1 && (last.x !== cell.x || last.y !== cell.y)) {
+        paint.drawAt(lineCells(last, cell))
+        strokeRef.current = cell
+      } else if (last && (e.buttons & 1) === 0) {
+        strokeRef.current = null
+      }
+      return
+    }
+
     const c = eventToCoord(e)
     if (!c) return
 
@@ -804,6 +865,19 @@ function CanvasView({
   }
 
   function onMouseDown(e: React.MouseEvent<HTMLCanvasElement>) {
+    if (paint.drawing) {
+      // A click, a tap (touch screens send mousedown after the tap) or the
+      // start of a mouse stroke. Touch panning sends no mouse events, so
+      // scrolling the zoomed wall never draws.
+      if (e.button !== 0) return
+      const cell = eventToCell(e)
+      if (!cell) return
+      e.preventDefault()
+      paint.beginStroke()
+      paint.drawAt([cell])
+      strokeRef.current = cell
+      return
+    }
     if (!paint.draft) return
     const c = eventToCoord(e)
     if (!c) return
@@ -828,6 +902,7 @@ function CanvasView({
   }
 
   function onMouseUp() {
+    strokeRef.current = null
     if (dragOffset) setDragOffset(null)
     if (resizing) setResizing(null)
   }
@@ -842,8 +917,9 @@ function CanvasView({
    * before any window.open call.
    */
   function onClickPixel(e: React.MouseEvent<HTMLCanvasElement>) {
-    // Ignore clicks while placing / dragging / resizing a draft.
-    if (paint.draft || dragOffset || resizing) return
+    // Ignore clicks while drawing (mousedown did the work) or while placing
+    // / dragging / resizing a draft.
+    if (paint.drawing || paint.draft || dragOffset || resizing) return
     if (linkUrl) {
       setOutboundUrl(linkUrl)
       return
@@ -863,13 +939,51 @@ function CanvasView({
   }
 
   function zoomIn() {
-    setZoom((z) => Math.min(z * 1.5, 8))
+    setZoom((z) => Math.min(z * 1.5, MAX_ZOOM))
   }
   function zoomOut() {
     setZoom((z) => Math.max(z / 1.5, 1))
   }
   function zoomReset() {
     setZoom(1)
+  }
+
+  /**
+   * Enter drawing: zoom until a wall pixel is comfortably clickable and
+   * centre the picked spot (or whatever is in the middle of the view).
+   */
+  function startDrawing() {
+    const scroller = canvasScrollRef.current
+    const stack = canvasStackRef.current
+    let focus = pickedSpot
+    if (!focus && scroller && stack) {
+      const sr = stack.getBoundingClientRect()
+      if (sr.width && sr.height) {
+        focus = {
+          x: Math.floor(((scroller.scrollLeft + scroller.clientWidth / 2) / sr.width) * canvasWidth),
+          y: Math.floor(((scroller.scrollTop + scroller.clientHeight / 2) / sr.height) * canvasHeight),
+        }
+      }
+    }
+    paint.startDrawing()
+    submit.reset()
+    setSpotDialogOpen(false)
+    if (!scroller || !scroller.clientWidth) return
+    const wanted = Math.min(MAX_ZOOM, Math.ceil((DRAW_PIXEL_CSS_PX * canvasWidth) / scroller.clientWidth))
+    setZoom((z) => Math.max(z, wanted))
+    if (!focus) return
+    const target = focus
+    window.setTimeout(() => {
+      const sc = canvasScrollRef.current
+      const st = canvasStackRef.current
+      if (!sc || !st) return
+      const sr = st.getBoundingClientRect()
+      sc.scrollTo({
+        left: Math.max(0, ((target.x + 0.5) / canvasWidth) * sr.width - sc.clientWidth / 2),
+        top: Math.max(0, ((target.y + 0.5) / canvasHeight) * sr.height - sc.clientHeight / 2),
+        behavior: 'smooth',
+      })
+    }, 150)
   }
 
   // Ctrl/Cmd + wheel zooms; plain wheel scrolls (browser default) when zoomed.
@@ -879,7 +993,7 @@ function CanvasView({
     const delta = -Math.sign(e.deltaY)
     setZoom((z) => {
       const next = delta > 0 ? z * 1.2 : z / 1.2
-      return Math.max(1, Math.min(8, next))
+      return Math.max(1, Math.min(MAX_ZOOM, next))
     })
   }
 
@@ -914,11 +1028,25 @@ function CanvasView({
             onLoad={paint.load}
             onResize={paint.resize}
             onClear={() => {
-              paint.clear()
+              // × on a drawing empties it and keeps drawing; anything else
+              // (an image, or leaving drawing) clears the panel.
+              if (paint.drawing && paint.draft) paint.clearDrawing()
+              else paint.clear()
               submit.reset()
             }}
             quoteTotal={quote.total}
             quoteLoading={quote.isLoading}
+            quoteStale={quote.isStale}
+            draw={{
+              active: paint.drawing,
+              color: paint.drawColor,
+              tool: paint.drawTool,
+              canUndo: paint.canUndo,
+              onStart: startDrawing,
+              onColor: paint.setDrawColor,
+              onTool: paint.setDrawTool,
+              onUndo: paint.undo,
+            }}
             quoteError={quote.error ? quote.error.message : null}
             canSubmit={isConnected && isDeployed && walletChainSupported && walletMatchesViewer}
             submitStatus={submit.status}
@@ -999,13 +1127,16 @@ function CanvasView({
               onMouseUp={onMouseUp}
               onClick={onClickPixel}
               onMouseLeave={() => {
+                strokeRef.current = null
                 setHover(null)
                 setCursorClient(null)
                 if (dragOffset) setDragOffset(null)
                 if (resizing) setResizing(null)
               }}
               style={
-                paint.draft
+                paint.drawing
+                  ? { cursor: 'crosshair' }
+                  : paint.draft
                   ? {
                       cursor: resizing
                         ? resizing.corner === 'tl' || resizing.corner === 'br'
@@ -1035,9 +1166,29 @@ function CanvasView({
                 aria-hidden
               />
             )}
+            {paint.drawing && zoom >= 6 && (
+              <div
+                className="draw-grid"
+                style={{ backgroundSize: `${100 / canvasWidth}% ${100 / canvasHeight}%` }}
+                aria-hidden
+              />
+            )}
+            {paint.drawing && hover && (
+              <div
+                className={`draw-cursor${paint.drawTool === 'eraser' ? ' is-eraser' : ''}`}
+                style={{
+                  left: `${(hover.x / canvasWidth) * 100}%`,
+                  top: `${(hover.y / canvasHeight) * 100}%`,
+                  width: `${100 / canvasWidth}%`,
+                  height: `${100 / canvasHeight}%`,
+                  ...(paint.drawTool === 'pencil' ? { background: colorToHex(paint.drawColor) } : {}),
+                }}
+                aria-hidden
+              />
+            )}
             {paint.draft && (
               <div
-                className="draft-outline"
+                className={`draft-outline${drawnDraft ? ' is-drawn' : ''}`}
                 style={{
                   left: `${(paint.draft.x / canvasWidth) * 100}%`,
                   top: `${(paint.draft.y / canvasHeight) * 100}%`,
@@ -1046,7 +1197,7 @@ function CanvasView({
                 }}
                 aria-hidden
               >
-                {!draftTouched && (
+                {!draftTouched && !drawnDraft && (
                   <span className="draft-outline-label">Drag to move</span>
                 )}
                 <span className="draft-coord">
@@ -1201,6 +1352,7 @@ function CanvasView({
           genesisLeft={genesisLeft}
           chainName={activeChain?.name}
           imageLoaded={paint.draft != null}
+          onDraw={startDrawing}
           onChooseImage={() => {
             // The upload input lives in the paint panel while no draft
             // exists. The card stays open until the image lands.
@@ -1218,7 +1370,7 @@ function CanvasView({
       {/* Floating hover tooltip, positioned in viewport coords. Disabled
           while the user is placing / dragging / resizing a draft stamp
           (the placement UX shouldn't fight with the inspector). */}
-      {cursorClient && hover && !paint.draft && (
+      {cursorClient && hover && !paint.draft && !paint.drawing && (
         <PixelHoverTooltip
           anchor={{ ...cursorClient, x: hover.x, y: hover.y }}
           info={info}

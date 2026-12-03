@@ -7,6 +7,12 @@ import type { PaintedRegion } from './usePaintedRegions'
  * RGB grid plus the (x, y) position on the canvas.
  */
 export interface PaintDraft {
+  /**
+   * 'image': an uploaded file, movable and resizable. 'drawn': pixels the
+   * visitor placed by hand; fixed where they were drawn, mostly transparent,
+   * and priced pixel by pixel (useDraftQuote).
+   */
+  kind: 'image' | 'drawn'
   /** Original image filename for display. */
   name: string
   /** Natural pixel width of the uploaded image. */
@@ -218,6 +224,78 @@ function quantize(
   return { colors, thumbUrl: off.toDataURL('image/png') }
 }
 
+const EMPTY_PIXELS: ReadonlyMap<number, number> = new Map()
+/** Brand lime, so a first pixel shows up on the dark wall. */
+const DEFAULT_DRAW_COLOR = 0xa8ff2e
+const MAX_UNDO = 100
+
+function boundsOf(pixels: ReadonlyMap<number, number>, canvasWidth: number) {
+  if (pixels.size === 0) return null
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -1
+  let maxY = -1
+  for (const idx of pixels.keys()) {
+    const x = idx % canvasWidth
+    const y = (idx - x) / canvasWidth
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  return { minX, minY, maxX, maxY }
+}
+
+/**
+ * The hand-drawn pixels as a regular draft: their bounding box, with every
+ * pixel not drawn set to the transparent sentinel (skipped and not charged
+ * on chain).
+ */
+function buildDrawnDraft(pixels: ReadonlyMap<number, number>, canvasWidth: number): PaintDraft | null {
+  const box = boundsOf(pixels, canvasWidth)
+  if (!box) return null
+  const w = box.maxX - box.minX + 1
+  const h = box.maxY - box.minY + 1
+  const colors: number[] = new Array(w * h).fill(0xffffffff)
+  for (const [idx, color] of pixels) {
+    const x = idx % canvasWidth
+    const y = (idx - x) / canvasWidth
+    colors[(y - box.minY) * w + (x - box.minX)] = color
+  }
+  return {
+    kind: 'drawn',
+    name: 'hand-drawn',
+    sourceW: w,
+    sourceH: h,
+    w,
+    h,
+    x: box.minX,
+    y: box.minY,
+    colors,
+    thumbUrl: thumbnail(colors, w, h),
+  }
+}
+
+function thumbnail(colors: number[], w: number, h: number): string {
+  if (typeof document === 'undefined') return ''
+  const off = document.createElement('canvas')
+  off.width = w
+  off.height = h
+  const ctx = off.getContext('2d')
+  if (!ctx) return ''
+  const img = ctx.createImageData(w, h)
+  for (let i = 0; i < colors.length; i++) {
+    const c = colors[i]
+    if (c === 0xffffffff) continue
+    img.data[i * 4] = (c >>> 16) & 0xff
+    img.data[i * 4 + 1] = (c >>> 8) & 0xff
+    img.data[i * 4 + 2] = c & 0xff
+    img.data[i * 4 + 3] = 0xff
+  }
+  ctx.putImageData(img, 0, 0)
+  return off.toDataURL('image/png')
+}
+
 /**
  * Loads an image file at its natural size (clamped to the per-tx pixel cap
  * if necessary, aspect ratio preserved). Exposes `resize` so the user can
@@ -262,6 +340,114 @@ export function usePaintDraft({
       sourceBitmapRef.current = null
     }
   }, [])
+
+  // ---- Hand drawing (GitLab #4) -------------------------------------
+  // Drawn pixels keyed by canvas index (y * canvasWidth + x) → 0xRRGGBB.
+  // Mirrored in a ref so event handlers can validate a stroke against the
+  // latest pixels without waiting for a render.
+  const [drawing, setDrawing] = useState(false)
+  const [drawnPixels, setDrawnPixels] = useState<ReadonlyMap<number, number>>(EMPTY_PIXELS)
+  const drawnRef = useRef<ReadonlyMap<number, number>>(EMPTY_PIXELS)
+  const [history, setHistory] = useState<ReadonlyArray<ReadonlyMap<number, number>>>([])
+  const [drawColor, setDrawColor] = useState<number>(DEFAULT_DRAW_COLOR)
+  const [drawTool, setDrawTool] = useState<'pencil' | 'eraser'>('pencil')
+
+  const setPixels = useCallback((next: ReadonlyMap<number, number>) => {
+    drawnRef.current = next
+    setDrawnPixels(next)
+  }, [])
+
+  const exitDrawing = useCallback(() => {
+    setDrawing(false)
+    setPixels(EMPTY_PIXELS)
+    setHistory([])
+  }, [setPixels])
+
+  /** Switch the panel to drawing. Drops any uploaded image. */
+  const startDrawing = useCallback(() => {
+    setDraft(null)
+    disposeSource()
+    setError(null)
+    setPixels(EMPTY_PIXELS)
+    setHistory([])
+    setDrawTool('pencil')
+    setDrawing(true)
+  }, [disposeSource, setPixels])
+
+  /** Snapshot for undo; call once at the start of each click or stroke. */
+  const beginStroke = useCallback(() => {
+    const snap = drawnRef.current
+    setHistory((h) => (h[h.length - 1] === snap ? h : [...h, snap].slice(-MAX_UNDO)))
+  }, [])
+
+  /**
+   * Apply the current tool to canvas pixels. A pencil pixel that would
+   * stretch the drawing past `maxStampSide` on either side is refused, with
+   * a note, so the tag always fits the same size limit as an image.
+   */
+  const drawAt = useCallback(
+    (points: ReadonlyArray<{ x: number; y: number }>) => {
+      const prev = drawnRef.current
+      let next: Map<number, number> | null = null
+      let refused = false
+      let box = boundsOf(prev, canvasWidth)
+      for (const { x, y } of points) {
+        if (x < 0 || y < 0 || x >= canvasWidth || y >= canvasHeight) continue
+        const idx = y * canvasWidth + x
+        const cur = (next ?? prev).get(idx)
+        if (drawTool === 'eraser') {
+          if (cur === undefined) continue
+          next ??= new Map(prev)
+          next.delete(idx)
+          box = null // recomputed below if needed
+          continue
+        }
+        if (cur === drawColor) continue
+        if (cur === undefined) {
+          box ??= boundsOf(next ?? prev, canvasWidth)
+          const grown = box
+            ? {
+                minX: Math.min(box.minX, x),
+                maxX: Math.max(box.maxX, x),
+                minY: Math.min(box.minY, y),
+                maxY: Math.max(box.maxY, y),
+              }
+            : { minX: x, maxX: x, minY: y, maxY: y }
+          if (grown.maxX - grown.minX + 1 > maxStampSide || grown.maxY - grown.minY + 1 > maxStampSide) {
+            refused = true
+            continue
+          }
+          box = grown
+        }
+        next ??= new Map(prev)
+        next.set(idx, drawColor)
+      }
+      if (refused) setError(`A hand-drawn tag fits inside ${maxStampSide} × ${maxStampSide} pixels.`)
+      else if (next) setError(null)
+      if (next) setPixels(next)
+    },
+    [canvasWidth, canvasHeight, maxStampSide, drawTool, drawColor, setPixels],
+  )
+
+  /** Empty the drawing but keep drawing; undo brings it back. */
+  const clearDrawing = useCallback(() => {
+    if (drawnRef.current.size === 0) return
+    beginStroke()
+    setPixels(EMPTY_PIXELS)
+    setError(null)
+  }, [beginStroke, setPixels])
+
+  const undo = useCallback(() => {
+    if (history.length === 0) return
+    setPixels(history[history.length - 1])
+    setHistory(history.slice(0, -1))
+    setError(null)
+  }, [history, setPixels])
+
+  const drawnDraft = useMemo(
+    () => (drawing ? buildDrawnDraft(drawnPixels, canvasWidth) : null),
+    [drawing, drawnPixels, canvasWidth],
+  )
 
   const load = useCallback(
     async (file: File) => {
@@ -321,7 +507,9 @@ export function usePaintDraft({
           }
         : pickFreeSlot(w, h, canvasWidth, canvasHeight, regionsRef.current, viewport)
 
+      exitDrawing()
       setDraft({
+        kind: 'image',
         name: file.name,
         sourceW,
         sourceH,
@@ -333,7 +521,7 @@ export function usePaintDraft({
         thumbUrl: q.thumbUrl,
       })
     },
-    [canvasWidth, canvasHeight, maxStampSide, disposeSource, letterbox],
+    [canvasWidth, canvasHeight, maxStampSide, disposeSource, letterbox, exitDrawing],
   )
 
   /**
@@ -467,7 +655,8 @@ export function usePaintDraft({
     setDraft(null)
     setError(null)
     disposeSource()
-  }, [disposeSource])
+    exitDrawing()
+  }, [disposeSource, exitDrawing])
 
   /**
    * Toggle the letterbox layout. Re-quantises the current draft so the
@@ -509,7 +698,9 @@ export function usePaintDraft({
     })
   }, [canvasWidth, canvasHeight, maxStampSide])
 
-  const pixelCount = useMemo(() => (draft ? draft.w * draft.h : 0), [draft])
+  // While drawing, the drawn tag is the draft (null until the first pixel).
+  const current = drawing ? drawnDraft : draft
+  const pixelCount = current ? current.w * current.h : 0
 
   /**
    * Max width such that the stamp still fits under the UI side cap.
@@ -522,7 +713,7 @@ export function usePaintDraft({
    * within maxStampSide; solve for w.
    */
   const maxWidth = useMemo(() => {
-    if (!draft) return 1
+    if (!draft || draft.kind === 'drawn') return 1
     if (letterbox) return maxStampSide
     const r = draft.sourceW / draft.sourceH
     if (r >= 1) {
@@ -536,9 +727,21 @@ export function usePaintDraft({
   }, [draft, maxStampSide, letterbox])
 
   return {
-    draft,
+    draft: current,
     error,
     pixelCount,
+    drawing,
+    drawnCount: drawnPixels.size,
+    drawColor,
+    drawTool,
+    canUndo: history.length > 0,
+    setDrawColor,
+    setDrawTool,
+    startDrawing,
+    beginStroke,
+    drawAt,
+    clearDrawing,
+    undo,
     maxWidth,
     letterbox,
     load,

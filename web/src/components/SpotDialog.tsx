@@ -19,6 +19,8 @@ interface Props {
   chainName?: string
   imageLoaded: boolean
   onChooseImage: () => void
+  /** Draw pixels by hand instead of uploading (closes the card). */
+  onDraw?: () => void
   onClose: () => void
   onDone: () => void
 }
@@ -26,7 +28,7 @@ interface Props {
 const FADE_MS = 300
 const HANDOVER_MS = 4000
 
-export function SpotDialog({ spot, genesisLeft, chainName, imageLoaded, onChooseImage, onClose, onDone }: Props) {
+export function SpotDialog({ spot, genesisLeft, chainName, imageLoaded, onChooseImage, onDraw, onClose, onDone }: Props) {
   const [leaving, setLeaving] = useState(false)
   const leavingRef = useRef(false)
   // The parent passes fresh callbacks on every render (it re-renders on
@@ -100,11 +102,13 @@ export function SpotDialog({ spot, genesisLeft, chainName, imageLoaded, onChoose
           <li className={imageLoaded ? 'is-done' : 'is-current'}>
             <span className="spot-dialog-num">{imageLoaded ? '✓' : '2'}</span>
             <span>
-              <strong>Choose an image</strong>
+              <strong>{onDraw && !imageLoaded ? 'Choose an image or draw' : 'Choose an image'}</strong>
               <span className="spot-dialog-sub">
                 {imageLoaded
                   ? "It's on the wall, scaled to fit."
-                  : "PNG, JPG or GIF. It's scaled to fit, and you can move or resize it after."}
+                  : onDraw
+                    ? "PNG, JPG or GIF, scaled to fit. Or pick a colour and place pixels on the wall yourself."
+                    : "PNG, JPG or GIF. It's scaled to fit, and you can move or resize it after."}
               </span>
             </span>
           </li>
@@ -137,6 +141,11 @@ export function SpotDialog({ spot, genesisLeft, chainName, imageLoaded, onChoose
               <button type="button" className="spot-dialog-primary" onClick={onChooseImage}>
                 choose an image
               </button>
+              {onDraw && (
+                <button type="button" className="spot-dialog-secondary" onClick={onDraw}>
+                  draw by hand
+                </button>
+              )}
               <button type="button" className="link-btn" onClick={() => leave(close)}>
                 pick another spot
               </button>

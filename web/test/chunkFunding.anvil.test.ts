@@ -9,10 +9,11 @@ import {
 import { privateKeyToAccount } from 'viem/accounts'
 import { beforeAll, describe, expect, it } from 'vitest'
 
-// Local anvil deploys the current source = the v1.1 build (adds chain 999),
-// which lands at CANVAS_ADDRESS_V1_1. Alias it so the rest of the test reads
-// naturally.
-import { CANVAS_ADDRESS_V1_1 as CANVAS_ADDRESS, canvasAbi } from '../src/contracts/canvas'
+// Local anvil deploys the current source, which since July 2026 is the v1.2
+// build (Robinhood Chain) and lands at CANVAS_ADDRESS_V1_2. Alias it so the
+// rest of the test reads naturally. (It pointed at V1_1 until Dec 2026 and
+// silently skipped in the meantime.)
+import { CANVAS_ADDRESS_V1_2 as CANVAS_ADDRESS, canvasAbi } from '../src/contracts/canvas'
 import { chunkDraft } from '../src/lib/chunkDraft'
 import { allocateChunkFunding, chunkCostWeights } from '../src/lib/chunkFunding'
 import type { PaintDraft } from '../src/hooks/usePaintDraft'
@@ -75,6 +76,7 @@ async function hasCode(address: `0x${string}`): Promise<boolean> {
 
 function makeDraft(): PaintDraft {
   return {
+    kind: 'image',
     name: 'test',
     sourceW: W,
     sourceH: H,
@@ -246,5 +248,88 @@ describe('multi-chunk funding against a live Canvas', () => {
       })) as readonly [number, bigint, number]
       expect(px[0]).toBe(NEW_COLOR)
     }
+  })
+})
+
+/**
+ * A hand-drawn tag (GitLab #4): a few pixels in a wide, mostly transparent
+ * bounding box. At Ethereum's ~552 px cap it bands into 4 chunks, the middle
+ * two with nothing drawn. Those must be dropped (the contract reverts an
+ * all-transparent paint with EmptyStamp), and the band holding a pixel drawn
+ * over a hot tag must be funded for that pixel, not for its empty width.
+ */
+describe('hand-drawn tag against a live Canvas', () => {
+  const DX = 700
+  const DY = 600
+  const DW = 100
+  const DH = 20
+  const CAP = 552
+  const T = 0xffffffff
+  const HOT = { x: DX + 50, y: DY + DH - 1 } // bottom row, drawn over a hot pixel
+
+  function drawnDraft(): PaintDraft {
+    const colors: number[] = new Array(DW * DH).fill(T)
+    for (const dx of [0, 1, 2]) colors[dx] = 0xa8ff2e // top-left stroke
+    colors[(DH - 1) * DW + (DW - 1)] = 0xff3b30 // bottom-right pixel
+    colors[(HOT.y - DY) * DW + (HOT.x - DX)] = 0x0a84ff // over the hot pixel
+    return { kind: 'drawn', name: 'hand-drawn', sourceW: DW, sourceH: DH, w: DW, h: DH, x: DX, y: DY, colors, thumbUrl: '' }
+  }
+
+  it('drops empty bands, funds the hot pixel and lands every chunk', async (ctx) => {
+    if (!ready) return ctx.skip()
+
+    // Make one pixel far pricier than the floor (idempotent across runs).
+    const floor = await quoteTotal(DX + 10, DY, 1, 1)
+    if ((await quoteTotal(HOT.x, HOT.y, 1, 1)) < 20n * floor) {
+      const base = await quoteTotal(HOT.x, HOT.y, 1, 1)
+      const status = await paint({
+        x: HOT.x,
+        y: HOT.y,
+        w: 1,
+        h: 1,
+        colors: [0x112233],
+        value: base * 31n,
+        maxTotalCost: base * 31n,
+        reserveBps: 30n * BPS,
+      })
+      expect(status, 'pre-paint of hot pixel').toBe('success')
+    }
+
+    const chunks = chunkDraft(drawnDraft(), CAP)
+    expect(chunks.length, 'only the two bands with drawn pixels').toBe(2)
+
+    // Exact price of what is drawn: one quote per pixel here.
+    const drawnCost =
+      (await quoteTotal(DX, DY, 3, 1)) +
+      (await quoteTotal(DX + DW - 1, DY + DH - 1, 1, 1)) +
+      (await quoteTotal(HOT.x, HOT.y, 1, 1))
+
+    const weights = await chunkCostWeights(publicClient, chunks, CANVAS_ADDRESS)
+    expect(weights.reduce((s, w) => s + w, 0n), 'weights price exactly the drawn pixels').toBe(drawnCost)
+
+    const approved = (drawnCost * 11n) / 10n
+    const funding = allocateChunkFunding({ chunks, weights, value: approved, maxTotalCost: approved })
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i]
+      const status = await paint({
+        x: c.x,
+        y: c.y,
+        w: c.w,
+        h: c.h,
+        colors: c.colors,
+        value: funding[i].value,
+        maxTotalCost: funding[i].maxTotalCost,
+        reserveBps: BPS,
+      })
+      expect(status, `chunk ${i} paint`).toBe('success')
+    }
+
+    const hot = (await publicClient.readContract({
+      address: CANVAS_ADDRESS,
+      abi: canvasAbi,
+      functionName: 'pixelAt',
+      args: [HOT.x, HOT.y],
+    })) as readonly [number, bigint, number]
+    expect(hot[0]).toBe(0x0a84ff)
   })
 })

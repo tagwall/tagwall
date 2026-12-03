@@ -13,7 +13,7 @@ import {
 
 import { canvasAddress, canvasAbi } from '../contracts/canvas'
 import { chainNeedsExplicitGas } from '../lib/chainCaps'
-import { chunkDraft, type PaintChunk } from '../lib/chunkDraft'
+import { chunkDraft, TRANSPARENT, type PaintChunk } from '../lib/chunkDraft'
 import { allocateChunkFunding, chunkCostWeights } from '../lib/chunkFunding'
 import { decodeCanvasError, type DecodedCanvasError } from '../lib/decodeCanvasError'
 import { useViewerChainId } from '../lib/viewerChain'
@@ -44,7 +44,7 @@ export interface PaintSubmitBatchArgs {
   /**
    * When true, pre-flight reads pixelAt for every pixel in the draft and
    * masks any pixel whose current on-chain color matches the draft as
-   * transparent (high byte 0xFF). The contract skips transparent pixels
+   * transparent (0xFFFFFFFF). The contract skips transparent pixels
    * with no charge, so a retry after a partial paint pays only for the
    * pixels that actually changed. Worth the multicall round-trip when
    * the user is intentionally retrying; default off for fresh paints
@@ -69,7 +69,7 @@ export interface PaintSubmitBatchArgs {
 /**
  * Pre-flight: read pixelAt for every pixel in the draft and return a
  * new colors array where any pixel whose current on-chain color matches
- * the draft is masked transparent (high byte 0xFF). The contract skips
+ * the draft is masked transparent (0xFFFFFFFF). The contract skips
  * those pixels with no charge, making retries after partial paints
  * pay only for actually-dirty pixels.
  *
@@ -131,7 +131,9 @@ async function maskUnchangedPixels(
     // Compare 24-bit RGB only; high byte is the contract's transparency
     // marker and not stored.
     if ((currentColor & 0x00ffffff) === (masked[i] & 0x00ffffff)) {
-      masked[i] = masked[i] | 0xff000000 // mark transparent → contract skips
+      // Exactly 0xFFFFFFFF: the contract skips only that value and reverts
+      // InvalidColor on any other colour with high bits set.
+      masked[i] = TRANSPARENT
       skipped++
     }
   }
@@ -410,6 +412,23 @@ export function usePaintSubmitBatch() {
       }
 
       const chunks = chunkDraft(workingDraft, args.maxPixelsPerTx)
+      if (chunks.length === 0) {
+        // Every pixel is transparent, or (on a "Finish paint" retry)
+        // already on the wall in the right colour. The contract would
+        // revert EmptyStamp, so say so instead of opening the wallet.
+        setState({
+          status: 'error',
+          progress: null,
+          hash: null,
+          decodedError: {
+            friendly: args.skipUnchanged
+              ? 'Every pixel of this tag is already on the wall. Nothing left to pay for.'
+              : 'There are no visible pixels to paint.',
+            raw: 'no opaque pixels after chunking',
+          },
+        })
+        return
+      }
       const reserveBps = args.reserveMultiplierBps ?? BPS
 
       // Proportional allocation of max cost + msg.value per chunk, weighted by
