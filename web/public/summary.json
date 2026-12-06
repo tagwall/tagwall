@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T20:47:11Z",
+  "generatedAt": "2026-12-06T02:03:32Z",
   "windowDays": 7,
   "minPixels": 100,
   "allChains": {
@@ -10,10 +10,6 @@
     "weeklyActivePainters": 0,
     "gini": 0.0,
     "dailyActivity": [
-      {
-        "date": "2026-11-29",
-        "paints": 0
-      },
       {
         "date": "2026-11-30",
         "paints": 0
@@ -36,6 +32,10 @@
       },
       {
         "date": "2026-12-05",
+        "paints": 0
+      },
+      {
+        "date": "2026-12-06",
         "paints": 0
       }
     ]
@@ -81,7 +81,7 @@
       "chainId": 56,
       "chain": "BSC",
       "native": "BNB",
-      "caughtUp": false,
+      "caughtUp": true,
       "claimed": 1,
       "genesisClaimed": 1,
       "founderClaimed": 0,
@@ -119,8 +119,8 @@
       "chain": "PulseChain",
       "chainId": 369,
       "native": "PLS",
-      "windowStartBlock": 28172689,
-      "windowEndBlock": 28233169,
+      "windowStartBlock": 28174538,
+      "windowEndBlock": 28235018,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -128,10 +128,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 PLS",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -154,6 +150,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
@@ -164,8 +164,8 @@
       "chain": "Ethereum",
       "chainId": 1,
       "native": "ETH",
-      "windowStartBlock": 26516066,
-      "windowEndBlock": 26566466,
+      "windowStartBlock": 26517641,
+      "windowEndBlock": 26568041,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -173,10 +173,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 ETH",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -199,6 +195,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
@@ -209,8 +209,8 @@
       "chain": "Base",
       "chainId": 8453,
       "native": "ETH",
-      "windowStartBlock": 66264106,
-      "windowEndBlock": 66566506,
+      "windowStartBlock": 66359002,
+      "windowEndBlock": 66661402,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -218,10 +218,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 ETH",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -244,6 +240,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
@@ -254,8 +254,8 @@
       "chain": "BSC",
       "chainId": 56,
       "native": "BNB",
-      "windowStartBlock": 136427965,
-      "windowEndBlock": 137637565,
+      "windowStartBlock": 136470132,
+      "windowEndBlock": 137679732,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -263,10 +263,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 BNB",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -289,6 +285,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
@@ -299,8 +299,8 @@
       "chain": "HyperEVM",
       "chainId": 999,
       "native": "HYPE",
-      "windowStartBlock": 52512530,
-      "windowEndBlock": 53117330,
+      "windowStartBlock": 52531825,
+      "windowEndBlock": 53136625,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -308,10 +308,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 HYPE",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -334,6 +330,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
@@ -344,8 +344,8 @@
       "chain": "Robinhood",
       "chainId": 4663,
       "native": "ETH",
-      "windowStartBlock": 124890948,
-      "windowEndBlock": 130938948,
+      "windowStartBlock": 125063461,
+      "windowEndBlock": 131111461,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -353,10 +353,6 @@
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 ETH",
       "dailyActivity": [
-        {
-          "date": "2026-11-29",
-          "paints": 0
-        },
         {
           "date": "2026-11-30",
           "paints": 0
@@ -379,6 +375,10 @@
         },
         {
           "date": "2026-12-05",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-06",
           "paints": 0
         }
       ],
