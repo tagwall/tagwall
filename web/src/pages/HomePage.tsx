@@ -17,6 +17,7 @@ import { StatsCards } from '../components/StatsCards'
 import { HomeIntro } from '../components/HomeIntro'
 import { OutboundLinkModal } from '../components/OutboundLinkModal'
 import { FounderClaimPrompt } from '../components/FounderClaimPrompt'
+import { DrawTools } from '../components/DrawTools'
 import { PaintControls } from '../components/PaintControls'
 import { SpotDialog } from '../components/SpotDialog'
 import { useCanvasDeployed } from '../hooks/useCanvasDeployed'
@@ -37,7 +38,7 @@ import {
   type TileCoord,
 } from '../hooks/useTilePixels'
 import { chainPixelCap } from '../lib/chainCaps'
-import { colorToHex } from '../lib/format'
+import { colorToHex, formatCost } from '../lib/format'
 import { MAX_ZOOM } from '../lib/zoom'
 
 const MAJOR_GRIDLINE_EVERY = 100
@@ -998,7 +999,7 @@ function CanvasView({
   }
 
   return (
-    <section className="canvas-section" data-mobile-tab={mobileTab}>
+    <section className={`canvas-section${paint.drawing ? ' is-drawing' : ''}`} data-mobile-tab={mobileTab}>
       {/* New-chain launch announcement. Sits at the very top; self-hides
           after the launch window, on dismiss, or when already viewing the
           launched chain (see LaunchBanner + lib/launch.ts). */}
@@ -1284,6 +1285,44 @@ function CanvasView({
           Switches which of the Paint / Scores / Activity panels renders
           in the bottom sheet below the canvas. Canvas itself stays
           pinned at the top as the hero of every tab. */}
+      <div className="mobile-bottom">
+      {/* Phones only (CSS): while drawing, the palette and tools stay
+          pinned above the tab bar so the wall and the colours are both
+          in view. The paint panel's own copy is hidden at this width. */}
+      {paint.drawing && (
+        <div className="draw-dock" aria-label="Drawing tools">
+          <DrawTools
+            color={paint.drawColor}
+            tool={paint.drawTool}
+            canUndo={paint.canUndo}
+            onColor={paint.setDrawColor}
+            onTool={paint.setDrawTool}
+            onUndo={paint.undo}
+          />
+          <div className="draw-dock-summary">
+            {paint.drawnCount === 0 ? (
+              <span className="draw-dock-hint">Tap the wall to place a pixel</span>
+            ) : (
+              <span>
+                {paint.drawnCount} px ·{' '}
+                {quote.total === null || quote.isStale ? '…' : formatCost(quote.total)}{' '}
+                <span className="token">{nativeSymbol}</span>
+              </span>
+            )}
+            <button
+              type="button"
+              className="draw-tool draw-dock-next"
+              disabled={paint.drawnCount === 0}
+              onClick={() => {
+                setMobileTab('paint')
+                document.querySelector('.paint-controls')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }}
+            >
+              paint ↓
+            </button>
+          </div>
+        </div>
+      )}
       <nav className="mobile-tabs" role="tablist" aria-label="Mobile panels">
         <button
           role="tab"
@@ -1310,6 +1349,7 @@ function CanvasView({
           Activity
         </button>
       </nav>
+      </div>{/* /mobile-bottom */}
 
       {/* Below-canvas dock. Wide viewports: 2-column [Leaderboard |
           ActivityFeed] with StatsCards spanning below. Narrow: stacks

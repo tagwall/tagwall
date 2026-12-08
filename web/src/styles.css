@@ -5422,3 +5422,43 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   cursor: pointer;
 }
 .spot-dialog-secondary:hover { background: rgba(168, 255, 46, 0.08); }
+
+/* Phones: while drawing, the palette and tools sit pinned just above the
+   tab bar (HomePage .draw-dock), so the wall and the colours are in view
+   together. The minimap would cover the drawing area, so it hides, and
+   the paint panel's copy of the tools hides too. */
+.mobile-bottom { display: contents; }
+.draw-dock { display: none; }
+@media (max-width: 720px) {
+  .mobile-bottom {
+    display: block;
+    position: sticky;
+    bottom: 0;
+    z-index: 10;
+  }
+  .mobile-bottom .mobile-tabs { position: static; }
+  .draw-dock {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--tw-panel);
+    border-top: 1px solid var(--tw-accent);
+  }
+  .draw-dock .draw-tools { margin-top: 0; gap: 8px; }
+  .draw-dock .draw-palette { grid-template-columns: repeat(9, 1fr); gap: 6px; }
+  .draw-dock .draw-swatch { width: 100%; height: 30px; }
+  .draw-dock .draw-tool { padding: 6px 12px; }
+  .draw-dock-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font: 500 12px 'JetBrains Mono', ui-monospace, monospace;
+    color: var(--tw-fg-bright);
+  }
+  .draw-dock-hint { color: var(--tw-dim); }
+  .draw-dock-next:not(:disabled) { color: var(--tw-accent); border-color: var(--tw-accent); }
+  .canvas-section.is-drawing .minimap-overlay { display: none; }
+  .paint-controls .draw-tools { display: none; }
+}
