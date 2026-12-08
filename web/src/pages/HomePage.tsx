@@ -1409,8 +1409,9 @@ function CanvasView({
 
       {/* Floating hover tooltip, positioned in viewport coords. Disabled
           while the user is placing / dragging / resizing a draft stamp
-          (the placement UX shouldn't fight with the inspector). */}
-      {cursorClient && hover && !paint.draft && !paint.drawing && (
+          (the placement UX shouldn't fight with the inspector), and while
+          the spot card is open: on a phone it covered the card's buttons. */}
+      {cursorClient && hover && !paint.draft && !paint.drawing && !spotDialogOpen && (
         <PixelHoverTooltip
           anchor={{ ...cursorClient, x: hover.x, y: hover.y }}
           info={info}

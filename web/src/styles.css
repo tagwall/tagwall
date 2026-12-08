@@ -5462,3 +5462,8 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   .canvas-section.is-drawing .minimap-overlay { display: none; }
   .paint-controls .draw-tools { display: none; }
 }
+
+/* While drawing, the paint panel's price line comes and goes below the wall.
+   Scroll anchoring then scrolls the page by that line's height, which moves
+   the wall under the finger mid-drawing. */
+html:has(.canvas-section.is-drawing) { overflow-anchor: none; }
