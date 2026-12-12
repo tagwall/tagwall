@@ -24,8 +24,11 @@ export interface PaintChunk {
  * number of chunks. For a 33×60 stamp at cap=1500: maxBandH = 45,
  * producing one 33×45 chunk (1485 px) and one 33×15 chunk (495 px).
  *
- * Each band is then trimmed to its opaque pixels, and a band with none is
- * dropped (see trimToOpaque), so a fully transparent stamp returns [].
+ * The stamp is trimmed to its opaque pixels first (the few pixels left
+ * of a big shared drawing are one transaction, not however many its
+ * rectangle spans),
+ * then each band is, and a band with none is dropped (see trimToOpaque), so
+ * a fully transparent stamp returns [].
  *
  * Guarantees:
  *   - Every chunk satisfies `chunk.w * chunk.h <= maxPixelsPerTx`.
@@ -37,7 +40,9 @@ export interface PaintChunk {
  * which for the current 60-side UI cap is impossible (60 << 1500).
  */
 export function chunkDraft(draft: PaintDraft, maxPixelsPerTx: number): PaintChunk[] {
-  const { x, y, w, h, colors } = draft
+  const stamp = trimToOpaque({ ...draft, pixels: draft.w * draft.h })
+  if (!stamp) return []
+  const { x, y, w, h, colors } = stamp
 
   if (w > maxPixelsPerTx) {
     throw new Error(
@@ -46,8 +51,7 @@ export function chunkDraft(draft: PaintDraft, maxPixelsPerTx: number): PaintChun
   }
 
   if (w * h <= maxPixelsPerTx) {
-    const only = trimToOpaque({ x, y, w, h, colors, pixels: w * h })
-    return only ? [only] : []
+    return [{ x, y, w, h, colors, pixels: w * h }]
   }
 
   const maxBandH = Math.floor(maxPixelsPerTx / w)

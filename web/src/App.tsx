@@ -42,6 +42,9 @@ export default function App() {
               solana). Both share this layout's chrome. */}
           <Route path="/" element={<CanvasRouter />} />
           <Route path="/pixel/:coord" element={<CanvasRouter />} />
+          {/* A shared drawing: everyone with the link draws on it together,
+              live, and any of them can paint it (GitLab #5). */}
+          <Route path="/d/:draftId" element={<CanvasRouter />} />
           {/* Legacy /stats links still resolve to the canvas page; the
               stats content now lives inline below the canvas. */}
           <Route path="/stats" element={<CanvasRouter />} />

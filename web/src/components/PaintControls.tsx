@@ -20,6 +20,7 @@ import {
 import { MAX_ZOOM } from '../lib/zoom'
 import { DrawTools } from './DrawTools'
 import { Minimap } from './Minimap'
+import { ShareDraft } from './ShareDraft'
 
 // Slippage buffer applied to the quoted cost when building `maxTotalCost`
 // and `msg.value`. Protects against a concurrent paint landing in the same
@@ -87,6 +88,9 @@ interface Props {
     skipUnchanged?: boolean
   }) => Promise<void> | void
   disabledReason?: string
+  /** Set while no wallet is connected: the paint button becomes a connect
+   *  button, rather than a greyed-out one with the reason in small print. */
+  connect?: { onConnect: () => void; busy: boolean; error: string | null }
   /** Optionally prefills the referrer field with a share link (e.g. ?ref=0x...). */
   defaultReferrer?: string
   /**
@@ -163,6 +167,21 @@ interface Props {
     onTool: (tool: 'pencil' | 'eraser') => void
     onUndo: () => void
   }
+  /** Set when `draft` is a shared drawing (GitLab #5): how much of it is on
+   *  the wall already, and who else is drawing it. `left` is what a paint
+   *  costs; `draft` has the rest blanked. */
+  room?: {
+    total: number
+    left: number
+    /** False until the wall under the drawing has loaded. */
+    ready: boolean
+    people: number
+    /** Somebody else is paying for it right now. */
+    lockedByOther: boolean
+  } | null
+  /** Offer to draw the draft with friends. Off where the wall has no shared
+   *  drawings (Solana view). */
+  canInvite?: boolean
 }
 
 function shortenHash(h: string): string {
@@ -206,6 +225,7 @@ export function PaintControls({
   txHash,
   onSubmit,
   disabledReason,
+  connect,
   defaultReferrer,
   batchProgress,
   canAtomicBatch,
@@ -231,6 +251,8 @@ export function PaintControls({
   chainName,
   quoteStale = false,
   draw,
+  room = null,
+  canInvite = false,
 }: Props) {
   const usdRate = useNativeUsdPrice(chainId)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -326,10 +348,11 @@ export function PaintControls({
     }
     return n
   }, [draft])
-  // A hand-drawn tag is quoted pixel by pixel already (useDraftQuote), so
-  // its quote is exact and must not be scaled again.
+  // A hand-drawn tag or a shared drawing is quoted pixel by pixel
+  // already (useDraftQuote), so its quote is exact and must not be scaled
+  // again.
   const effectiveQuoteTotal =
-    quoteTotal !== null && draft?.kind !== 'drawn' && pixelCount > 0 && opaqueCount < pixelCount
+    quoteTotal !== null && draft?.kind === 'image' && pixelCount > 0 && opaqueCount < pixelCount
       ? (quoteTotal * BigInt(opaqueCount)) / BigInt(pixelCount)
       : quoteTotal
 
@@ -390,12 +413,17 @@ export function PaintControls({
     })
   }
 
+  // Every pixel of the shared drawing is on the wall already.
+  const planDone = room !== null && room.ready && room.left === 0
+
   const submitDisabled =
     !canSubmit ||
     !draft ||
     quoteTotal === null ||
     quoteLoading ||
     quoteStale ||
+    planDone ||
+    (room !== null && (room.lockedByOther || !room.ready)) ||
     !linkValid ||
     !referrerValid ||
     submitStatus === 'pending' ||
@@ -403,9 +431,15 @@ export function PaintControls({
     insufficientFunds
 
   let submitLabel = 'Tag it'
+  if (planDone) submitLabel = 'All painted'
+  else if (room?.lockedByOther) submitLabel = 'Someone is painting it…'
+  else if (room) submitLabel = `Paint ${room.left.toLocaleString('en-US')} px`
   if (submitStatus === 'pending') submitLabel = 'Confirm in wallet…'
   else if (submitStatus === 'confirming') submitLabel = 'Pending transaction…'
   else if (submitStatus === 'success') submitLabel = 'Tagged. Go again?'
+
+  const mustConnect = connect !== undefined && !planDone && !room?.lockedByOther
+  if (mustConnect) submitLabel = connect.busy ? 'Check your wallet…' : 'Connect wallet to paint'
 
   // Busy = paint in flight (awaiting wallet confirm, or broadcast and
   // waiting for a block). The button is disabled in these states, so it
@@ -424,7 +458,7 @@ export function PaintControls({
   else if (insufficientFunds && nativeBalance && maxTotalCost !== null)
     statusLine = {
       kind: 'err',
-      text: `Not enough ${nativeBalance.symbol} to cover this tag plus gas: it costs about ${formatCost(maxTotalCost)} ${nativeBalance.symbol} and the wallet holds ${formatCost(nativeBalance.value)}. Add funds or shrink the stamp.`,
+      text: `Not enough ${nativeBalance.symbol} to cover this tag plus gas: it costs about ${formatCost(maxTotalCost)} ${nativeBalance.symbol} and the wallet holds ${formatCost(nativeBalance.value)}. Add funds or ${room ? 'draw a smaller tag' : 'shrink the stamp'}.`,
     }
   // Referrer errors render inline under the referrer input (pc-field-err),
   // not in the shared status line; that way the user sees the message right
@@ -433,6 +467,10 @@ export function PaintControls({
     statusLine = { kind: 'info', text: `Tx ${shortenHash(txHash)} broadcast; waiting for a block.` }
   else if (batchProgress && batchProgress.total > 1 && submitStatus !== 'idle' && submitStatus !== 'success')
     statusLine = { kind: 'info', text: `Submitting chunk ${batchProgress.done} of ${batchProgress.total}…` }
+  else if (mustConnect)
+    statusLine = connect.error
+      ? { kind: 'err', text: connect.error }
+      : { kind: 'info', text: 'You pay nothing until you confirm the price in your wallet.' }
   else if (disabledReason && submitStatus === 'idle')
     statusLine = { kind: 'info', text: disabledReason }
 
@@ -687,13 +725,15 @@ export function PaintControls({
               the entire start-over affordance; replacing means clearing
               and re-uploading via the empty-state dropzone. */}
           <div className="pz pz-image">
-            <div className="pz-label">{drawnDraft ? '01 · Drawing' : '01 · Image'}</div>
+            <div className="pz-label">{room ? '01 · Shared drawing' : drawnDraft ? '01 · Drawing' : '01 · Image'}</div>
             <div className="pz-image-row">
               <img className="pz-thumb" src={draft.thumbUrl} alt="Current paint preview" />
               <div className="pz-image-meta">
                 <div className="pz-filename" title={draft.name}>{draft.name}</div>
                 <div className="pz-dims">
-                  {drawnDraft
+                  {room
+                    ? `${(room.total - room.left).toLocaleString('en-US')} of ${room.total.toLocaleString('en-US')} px on the wall`
+                    : drawnDraft
                     ? `${opaqueCount.toLocaleString('en-US')} px in ${draft.w}×${draft.h}`
                     : scaled
                     ? `${draft.sourceW}×${draft.sourceH} → ${draft.w}×${draft.h} px`
@@ -703,8 +743,8 @@ export function PaintControls({
               <button
                 className="pz-clear"
                 onClick={onClear}
-                title={drawnDraft ? 'Clear this drawing' : 'Clear this draft'}
-                aria-label={drawnDraft ? 'Clear drawing' : 'Clear draft'}
+                title={room ? 'Leave this drawing' : drawnDraft ? 'Clear this drawing' : 'Clear this draft'}
+                aria-label={room ? 'Leave this drawing' : drawnDraft ? 'Clear drawing' : 'Clear draft'}
               >
                 ×
               </button>
@@ -712,7 +752,15 @@ export function PaintControls({
             {drawnDraft && drawTools}
             {/* Scale slider lives in Image zone — it's a sizing control,
                 conceptually part of the uploaded image's staging. */}
-            {!drawnDraft && (
+            {room && (
+              <div className="pz-plan-how">
+                {room.people > 1
+                  ? `Drawing with ${room.people - 1} other ${room.people === 2 ? 'person' : 'people'}. `
+                  : 'Send the link to a friend and draw it together. '}
+                Whoever paints it pays for all of it.
+              </div>
+            )}
+            {draft.kind === 'image' && (
             <label className="pz-scale" htmlFor="paint-resize">
               <span className="pz-scale-label">Scale</span>
               <input
@@ -775,7 +823,9 @@ export function PaintControls({
             <div className="pz-cost">
               <div className="pz-cost-line pz-cost-line-primary">
                 <span className="pz-cost-value">
-                  {quoteLoading
+                  {planDone
+                    ? '0'
+                    : quoteLoading
                     ? '…'
                     : quoteError
                     ? 'err'
@@ -785,7 +835,7 @@ export function PaintControls({
                 </span>
                 <span className="pz-cost-unit">{nativeSymbol}</span>
               </div>
-              {scaledCostUsdLabel && (
+              {scaledCostUsdLabel && !planDone && (
                 <div className="pz-cost-line pz-cost-usd">
                   ≈ {scaledCostUsdLabel}
                 </div>
@@ -816,19 +866,21 @@ export function PaintControls({
           <div className="pz pz-cta">
             <button
               className={`pz-tag-btn${isBusy ? ' pz-tag-btn-busy' : ''}`}
-              disabled={submitDisabled}
-              onClick={() => handleSubmit()}
+              disabled={mustConnect ? connect.busy : submitDisabled}
+              // Some of a shared drawing may have been painted since its price
+              // was read, so check before charging for it.
+              onClick={() => (mustConnect ? connect.onConnect() : handleSubmit({ skipUnchanged: room !== null }))}
               aria-busy={isBusy}
             >
               {isBusy && <span className="pz-tag-spinner" aria-hidden="true" />}
               {submitLabel}
-              {!submitDisabled && submitStatus === 'idle' && ' →'}
+              {(mustConnect ? !connect.busy : !submitDisabled && submitStatus === 'idle') && ' →'}
             </button>
             {/* Brand line (Struck Out direction, GitLab #3). Worded to stay
                 true alongside overwrites: the record of the paint is what
                 nobody can erase, not the visible pixel. */}
             <div className="pz-cta-promise">No admin. Nobody can erase that you painted it.</div>
-            {(maxTotalCost !== null || chunksMessage) && (
+            {(maxTotalCost !== null || chunksMessage) && !planDone && (
               <div className="pz-cta-meta">
                 {maxTotalCost !== null && (
                   <div className={`pz-cta-meta-line ${needsBatching ? 'pz-cost-warn' : ''}`}>
@@ -867,6 +919,9 @@ export function PaintControls({
               >
                 {statusLine.text}
               </div>
+            )}
+            {canInvite && chainId !== null && (
+              <ShareDraft draft={draft} chainId={chainId} address={connectedAddress} inRoom={room !== null} />
             )}
             {/* HyperEVM (chain 999): paints over the small-block limit need
                 "big blocks" enabled on the wallet (a one-time HyperCore

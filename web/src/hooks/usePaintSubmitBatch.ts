@@ -13,8 +13,8 @@ import {
 
 import { canvasAddress, canvasAbi } from '../contracts/canvas'
 import { chainNeedsExplicitGas } from '../lib/chainCaps'
-import { chunkDraft, TRANSPARENT, type PaintChunk } from '../lib/chunkDraft'
-import { allocateChunkFunding, chunkCostWeights } from '../lib/chunkFunding'
+import { chunkDraft, isTransparent, TRANSPARENT, type PaintChunk } from '../lib/chunkDraft'
+import { allocateChunkFunding, chunkCostWeights, QUOTE_BATCH_BYTES } from '../lib/chunkFunding'
 import { decodeCanvasError, type DecodedCanvasError } from '../lib/decodeCanvasError'
 import { useViewerChainId } from '../lib/viewerChain'
 import type { PaintDraft } from './usePaintDraft'
@@ -73,9 +73,10 @@ export interface PaintSubmitBatchArgs {
  * those pixels with no charge, making retries after partial paints
  * pay only for actually-dirty pixels.
  *
- * Cost: one multicall over (w*h) pixelAt reads. Multicall3 batches
- * them into a single RPC; for a 38x38 stamp (1,444 pixels) latency is
- * typically 200–500ms over a fast RPC.
+ * Cost: one multicall of pixelAt reads over the draft's opaque pixels,
+ * sent about 480 to a request. viem's default request is 1 KB of calldata,
+ * which would be some 15 reads each and hundreds of requests for a large
+ * stamp, a share of them through our own Worker.
  *
  * Note: this checks color match only. URL match would require resolving
  * the chain's linkId for our retry URL, which the registry doesn't
@@ -93,8 +94,11 @@ async function maskUnchangedPixels(
 ): Promise<{ colors: number[]; skipped: number }> {
   const { x, y, w, h, colors } = draft
   const reads = []
+  const readIndex: number[] = []
   for (let dy = 0; dy < h; dy++) {
     for (let dx = 0; dx < w; dx++) {
+      if (isTransparent(colors[dy * w + dx])) continue
+      readIndex.push(dy * w + dx)
       reads.push({
         address: canvasAddr,
         abi: canvasAbi,
@@ -110,12 +114,14 @@ async function maskUnchangedPixels(
   const results = await publicClient.multicall({
     contracts: reads,
     allowFailure: true,
+    batchSize: QUOTE_BATCH_BYTES,
   })
 
   const masked = colors.slice()
   let skipped = 0
-  for (let i = 0; i < masked.length; i++) {
-    const r = results[i]
+  for (let k = 0; k < readIndex.length; k++) {
+    const i = readIndex[k]
+    const r = results[k]
     if (!r || r.status !== 'success') continue
     // pixelAt returns (uint24 color, uint256 lastPrice, uint32 linkId).
     // An earlier version of this code assumed a fourth `lastPaintedAt`

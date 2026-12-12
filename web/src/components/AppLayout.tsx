@@ -92,14 +92,14 @@ export function AppLayout() {
 
   // index.html is served for every route without its own file, and it
   // carries <link rel="canonical"> for "/" (scripts/prerender.mjs). That is
-  // right for the canvas views (/, /pixel/..., /stats, ?chain= links) but
+  // right for the canvas views (/, /pixel/..., /d/..., /stats, ?chain= links) but
   // would mark /founders, /share and the rest as copies of the home page,
   // so point it at the current path there. Keeps the origin the build used.
   const { pathname } = useLocation()
   useEffect(() => {
     const link = document.querySelector<HTMLLinkElement>('link[rel="canonical"]')
     if (!link) return
-    const canvasView = pathname === '/' || pathname === '/stats' || pathname.startsWith('/pixel/')
+    const canvasView = pathname === '/' || pathname === '/stats' || pathname.startsWith('/pixel/') || pathname.startsWith('/d/')
     link.href = new URL(canvasView ? '/' : pathname, link.href).href
   }, [pathname])
 

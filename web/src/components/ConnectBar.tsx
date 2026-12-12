@@ -7,13 +7,13 @@ import {
   useBalance,
   useChainId,
   useChains,
-  useConnect,
   useDisconnect,
   useSwitchChain,
 } from 'wagmi'
 import { Link, useSearchParams } from 'react-router-dom'
 
 import { useCanvasDeployed } from '../hooks/useCanvasDeployed'
+import { useConnectWallet } from '../hooks/useConnectWallet'
 import { shortenAddress } from '../lib/format'
 import { advanceRpcRotation } from '../lib/rpcPool'
 import { useViewerChainId, useSetViewerChain } from '../lib/viewerChain'
@@ -51,56 +51,8 @@ function formatNativeBalance(value: bigint, decimals: number): string {
  */
 export function ConnectBar() {
   const { address, isConnected, chainId: walletChainId } = useAccount()
-  const { connectAsync, connectors, error, isPending } = useConnect()
-  // Suppress noisy non-fatal connect errors that confuse users:
-  //   - "already pending"   → wallet_requestPermissions race when the
-  //                            user double-clicks Connect before
-  //                            MetaMask's popup mounts. Original request
-  //                            still resolves.
-  //   - "already connected" → wagmi v3 connector-state quirk after
-  //                            disconnect+reconnect. handleConnect()
-  //                            below catches and force-resets, so by
-  //                            the time it would surface here it's
-  //                            already been handled (or the user is
-  //                            mid-flow on the retry).
-  const visibleError =
-    error && !/already pending|already connected/i.test(error.message)
-      ? error
-      : null
-  const { disconnect, disconnectAsync } = useDisconnect()
-
-  // Wagmi v3.x has a known race: after `disconnect()` the connector's
-  // internal state can stay "connected" even though the React state
-  // says disconnected. The next `connect()` then throws "Connector
-  // already connected" and the Connect button looks frozen. Detect
-  // that error, force the connector to reset via `disconnectAsync`,
-  // then retry the connect once. Real errors (UserRejected, no
-  // provider, chain mismatch) still bubble normally.
-  const handleConnect = async () => {
-    const c = connectors[0]
-    if (!c) return
-    try {
-      await connectAsync({ connector: c })
-    } catch (err) {
-      const msg = (err as { message?: string })?.message ?? ''
-      if (/already connected/i.test(msg)) {
-        try {
-          await disconnectAsync()
-        } catch {
-          /* swallow — best-effort reset */
-        }
-        // Tiny gate so the connector's onDisconnect listener fires
-        // before we re-request. 50ms is empirical; longer made the
-        // UI feel laggy, shorter raced the same error again.
-        await new Promise((r) => setTimeout(r, 50))
-        try {
-          await connectAsync({ connector: c })
-        } catch {
-          /* second failure: let wagmi's error state handle it */
-        }
-      }
-    }
-  }
+  const { connect, canConnect, isPending, error: visibleError } = useConnectWallet()
+  const { disconnect } = useDisconnect()
   const chainId = useChainId()
   const chains = useChains()
   const { switchChain } = useSwitchChain()
@@ -441,15 +393,10 @@ export function ConnectBar() {
             </>
           ) : (
             <>
-              {/* Single Connect button. wagmi may surface multiple
-                  connectors (Injected + EIP-6963-discovered MetaMask),
-                  but the user-facing affordance is one — pick the first
-                  available connector and let the wallet's own dialog
-                  disambiguate from there. */}
-              {connectors[0] && (
+              {canConnect && (
                 <button
                   className="wallet-btn"
-                  onClick={handleConnect}
+                  onClick={() => void connect()}
                   disabled={isPending}
                   aria-busy={isPending}
                 >

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { PaintedRegion } from './usePaintedRegions'
 
@@ -10,7 +10,8 @@ export interface PaintDraft {
   /**
    * 'image': an uploaded file, movable and resizable. 'drawn': pixels the
    * visitor placed by hand; fixed where they were drawn, mostly transparent,
-   * and priced pixel by pixel (useDraftQuote).
+   * and priced pixel by pixel (useDraftQuote). A shared drawing (GitLab #5)
+   * is a 'drawn' one too.
    */
   kind: 'image' | 'drawn'
   /** Original image filename for display. */
@@ -70,6 +71,12 @@ export interface PaintDraftParams {
    * the canvas) instead of being placed in a random free slot.
    */
   getPreferredSpot?: () => { x: number; y: number } | null
+  /**
+   * Told about every change this visitor makes to a drawing, as flat
+   * [x, y, colour, ...] with colour -1 for an erased pixel. A shared
+   * drawing (GitLab #5) passes them on to everyone else drawing it.
+   */
+  onDrawChange?: (changes: number[]) => void
 }
 
 /**
@@ -272,11 +279,11 @@ function buildDrawnDraft(pixels: ReadonlyMap<number, number>, canvasWidth: numbe
     x: box.minX,
     y: box.minY,
     colors,
-    thumbUrl: thumbnail(colors, w, h),
+    thumbUrl: colorsThumbnail(colors, w, h),
   }
 }
 
-function thumbnail(colors: number[], w: number, h: number): string {
+export function colorsThumbnail(colors: readonly number[], w: number, h: number): string {
   if (typeof document === 'undefined') return ''
   const off = document.createElement('canvas')
   off.width = w
@@ -309,6 +316,7 @@ export function usePaintDraft({
   regions,
   getViewport,
   getPreferredSpot,
+  onDrawChange,
 }: PaintDraftParams) {
   const [draft, setDraft] = useState<PaintDraft | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -348,37 +356,78 @@ export function usePaintDraft({
   const [drawing, setDrawing] = useState(false)
   const [drawnPixels, setDrawnPixels] = useState<ReadonlyMap<number, number>>(EMPTY_PIXELS)
   const drawnRef = useRef<ReadonlyMap<number, number>>(EMPTY_PIXELS)
-  const [history, setHistory] = useState<ReadonlyArray<ReadonlyMap<number, number>>>([])
+  // Undo steps, newest last. Each holds what this visitor's click or stroke
+  // replaced (undefined where there was no pixel), not a copy of the whole
+  // drawing, so undoing on a shared drawing leaves everyone else's work be.
+  const historyRef = useRef<Map<number, number | undefined>[]>([])
+  const [undoSteps, setUndoSteps] = useState(0)
   const [drawColor, setDrawColor] = useState<number>(DEFAULT_DRAW_COLOR)
   const [drawTool, setDrawTool] = useState<'pencil' | 'eraser'>('pencil')
+  const onDrawChangeRef = useRef(onDrawChange)
+  useEffect(() => {
+    onDrawChangeRef.current = onDrawChange
+  })
 
   const setPixels = useCallback((next: ReadonlyMap<number, number>) => {
     drawnRef.current = next
     setDrawnPixels(next)
   }, [])
 
+  const resetHistory = useCallback(() => {
+    historyRef.current = []
+    setUndoSteps(0)
+  }, [])
+
+  /** Tell onDrawChange about pixels whose value changed. */
+  const report = useCallback(
+    (indices: Iterable<number>, now: ReadonlyMap<number, number>) => {
+      const out: number[] = []
+      for (const idx of indices) {
+        const x = idx % canvasWidth
+        out.push(x, (idx - x) / canvasWidth, now.get(idx) ?? -1)
+      }
+      if (out.length) onDrawChangeRef.current?.(out)
+    },
+    [canvasWidth],
+  )
+
   const exitDrawing = useCallback(() => {
     setDrawing(false)
     setPixels(EMPTY_PIXELS)
-    setHistory([])
-  }, [setPixels])
+    resetHistory()
+  }, [setPixels, resetHistory])
 
-  /** Switch the panel to drawing. Drops any uploaded image. */
-  const startDrawing = useCallback(() => {
-    setDraft(null)
-    disposeSource()
-    setError(null)
-    setPixels(EMPTY_PIXELS)
-    setHistory([])
-    setDrawTool('pencil')
-    setDrawing(true)
-  }, [disposeSource, setPixels])
+  /** Switch the panel to drawing, optionally starting from `initial`
+   *  (canvas index → colour). Drops any uploaded image. */
+  const startDrawing = useCallback(
+    (initial?: ReadonlyMap<number, number>) => {
+      setDraft(null)
+      disposeSource()
+      setError(null)
+      setPixels(initial ?? EMPTY_PIXELS)
+      resetHistory()
+      setDrawTool('pencil')
+      setDrawing(true)
+    },
+    [disposeSource, setPixels, resetHistory],
+  )
 
-  /** Snapshot for undo; call once at the start of each click or stroke. */
+  /** Start an undo step; call once at the start of each click or stroke. */
   const beginStroke = useCallback(() => {
-    const snap = drawnRef.current
-    setHistory((h) => (h[h.length - 1] === snap ? h : [...h, snap].slice(-MAX_UNDO)))
+    const h = historyRef.current
+    if (h.length && h[h.length - 1].size === 0) return
+    h.push(new Map())
+    if (h.length > MAX_UNDO) h.shift()
+    setUndoSteps(h.length)
   }, [])
+
+  /** Note what `idx` held before this step changed it. */
+  const remember = (idx: number, before: number | undefined) => {
+    const h = historyRef.current
+    if (!h.length) h.push(new Map())
+    const step = h[h.length - 1]
+    if (!step.has(idx)) step.set(idx, before)
+  }
 
   /**
    * Apply the current tool to canvas pixels. A pencil pixel that would
@@ -390,6 +439,7 @@ export function usePaintDraft({
       const prev = drawnRef.current
       let next: Map<number, number> | null = null
       let refused = false
+      const changed: number[] = []
       let box = boundsOf(prev, canvasWidth)
       for (const { x, y } of points) {
         if (x < 0 || y < 0 || x >= canvasWidth || y >= canvasHeight) continue
@@ -398,7 +448,9 @@ export function usePaintDraft({
         if (drawTool === 'eraser') {
           if (cur === undefined) continue
           next ??= new Map(prev)
+          remember(idx, cur)
           next.delete(idx)
+          changed.push(idx)
           box = null // recomputed below if needed
           continue
         }
@@ -420,29 +472,67 @@ export function usePaintDraft({
           box = grown
         }
         next ??= new Map(prev)
+        remember(idx, cur)
         next.set(idx, drawColor)
+        changed.push(idx)
       }
       if (refused) setError(`A hand-drawn tag fits inside ${maxStampSide} × ${maxStampSide} pixels.`)
       else if (next) setError(null)
-      if (next) setPixels(next)
+      if (next) {
+        setPixels(next)
+        setUndoSteps(historyRef.current.length)
+        report(changed, next)
+      }
     },
-    [canvasWidth, canvasHeight, maxStampSide, drawTool, drawColor, setPixels],
+    [canvasWidth, canvasHeight, maxStampSide, drawTool, drawColor, setPixels, report],
   )
 
   /** Empty the drawing but keep drawing; undo brings it back. */
   const clearDrawing = useCallback(() => {
-    if (drawnRef.current.size === 0) return
+    const prev = drawnRef.current
+    if (prev.size === 0) return
     beginStroke()
+    for (const [idx, c] of prev) remember(idx, c)
     setPixels(EMPTY_PIXELS)
+    setUndoSteps(historyRef.current.length)
     setError(null)
-  }, [beginStroke, setPixels])
+    report(prev.keys(), EMPTY_PIXELS)
+  }, [beginStroke, setPixels, report])
 
   const undo = useCallback(() => {
-    if (history.length === 0) return
-    setPixels(history[history.length - 1])
-    setHistory(history.slice(0, -1))
+    const h = historyRef.current
+    while (h.length && h[h.length - 1].size === 0) h.pop()
+    const step = h.pop()
+    setUndoSteps(h.length)
+    if (!step) return
+    const next = new Map(drawnRef.current)
+    for (const [idx, before] of step) {
+      if (before === undefined) next.delete(idx)
+      else next.set(idx, before)
+    }
+    setPixels(next)
     setError(null)
-  }, [history, setPixels])
+    report(step.keys(), next)
+  }, [setPixels, report])
+
+  /** Swap in a whole new copy of the drawing (a shared drawing coming back
+   *  after a dropped connection). Undo steps and tools stay as they are. */
+  const replaceDrawing = useCallback((next: ReadonlyMap<number, number>) => setPixels(next), [setPixels])
+
+  /** Changes somebody else made, as flat [x, y, colour, ...] (-1 erases).
+   *  Not undoable here, and not reported back. */
+  const applyRemote = useCallback(
+    (changes: readonly number[]) => {
+      const next = new Map(drawnRef.current)
+      for (let k = 0; k + 2 < changes.length; k += 3) {
+        const idx = changes[k + 1] * canvasWidth + changes[k]
+        if (changes[k + 2] < 0) next.delete(idx)
+        else next.set(idx, changes[k + 2])
+      }
+      setPixels(next)
+    },
+    [canvasWidth, setPixels],
+  )
 
   const drawnDraft = useMemo(
     () => (drawing ? buildDrawnDraft(drawnPixels, canvasWidth) : null),
@@ -734,7 +824,7 @@ export function usePaintDraft({
     drawnCount: drawnPixels.size,
     drawColor,
     drawTool,
-    canUndo: history.length > 0,
+    canUndo: undoSteps > 0,
     setDrawColor,
     setDrawTool,
     startDrawing,
@@ -742,6 +832,8 @@ export function usePaintDraft({
     drawAt,
     clearDrawing,
     undo,
+    applyRemote,
+    replaceDrawing,
     maxWidth,
     letterbox,
     load,

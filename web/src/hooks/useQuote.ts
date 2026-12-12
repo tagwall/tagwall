@@ -33,7 +33,7 @@ export function useQuote(region: { x: number; y: number; w: number; h: number } 
       enabled,
       // Re-quote every 8s while a draft sits still so a concurrent paint from
       // someone else doesn't leave the user looking at a stale cost.
-      refetchInterval: 8_000,
+      refetchInterval: QUOTE_REFRESH_MS,
       staleTime: 4_000,
     },
   })
@@ -44,6 +44,16 @@ export function useQuote(region: { x: number; y: number; w: number; h: number } 
   return { total, pixelsAffected, isLoading, error }
 }
 
+/** A draft somebody is about to pay for is re-priced this often. */
+const QUOTE_REFRESH_MS = 8_000
+/**
+ * A shared drawing is priced for everyone who opens its link, most of whom
+ * are only drawing or looking, and some of these reads go through our own
+ * Worker. A change to the drawing re-prices it straight away, and the paint
+ * itself re-reads the chain anyway.
+ */
+const SHARED_QUOTE_REFRESH_MS = 120_000
+
 /** How long a drawing must sit still before it is re-priced. */
 const DRAWN_QUOTE_DEBOUNCE_MS = 350
 
@@ -51,8 +61,9 @@ const DRAWN_QUOTE_DEBOUNCE_MS = 350
  * Cost quote for whatever draft is on the wall.
  *
  * An uploaded image is priced as its rectangle (PaintControls scales that
- * by the opaque fraction). A hand-drawn tag is mostly transparent and its
- * pixels can sit on tags of any price, so it is priced exactly instead: one
+ * by the opaque fraction). A hand-drawn tag, shared or not,
+ * is mostly transparent and its pixels can sit on tags of any price, so it
+ * is priced exactly instead: one
  * quote() per horizontal run of drawn pixels, summed, in one multicall.
  *
  * `isStale` is true while the drawing has changed since the last price
@@ -60,8 +71,8 @@ const DRAWN_QUOTE_DEBOUNCE_MS = 350
  * left out of the slippage cap. The previous price stays on screen meanwhile
  * so the cost doesn't flicker on every click.
  */
-export function useDraftQuote(draft: PaintDraft | null) {
-  const drawn = draft?.kind === 'drawn' ? draft : null
+export function useDraftQuote(draft: PaintDraft | null, opts: { shared?: boolean } = {}) {
+  const drawn = draft && draft.kind !== 'image' ? draft : null
   const rect = useQuote(drawn ? null : draft)
 
   const chainId = useViewerChainId()
@@ -87,14 +98,14 @@ export function useDraftQuote(draft: PaintDraft | null) {
       return results.reduce((sum, q) => sum + (q as readonly [bigint, number])[0], 0n)
     },
     placeholderData: keepPreviousData,
-    refetchInterval: 8_000,
+    refetchInterval: opts.shared ? SHARED_QUOTE_REFRESH_MS : QUOTE_REFRESH_MS,
     staleTime: 4_000,
   })
 
   if (!drawn) return { total: rect.total, isLoading: rect.isLoading, isStale: false, error: rect.error }
   return {
     total: runsQuery.data ?? null,
-    isLoading: runsQuery.data === undefined && !runsQuery.error,
+    isLoading: runs.length > 0 && runsQuery.data === undefined && !runsQuery.error,
     isStale: settled !== drawn || runsQuery.isPlaceholderData,
     error: runsQuery.error,
   }

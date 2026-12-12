@@ -90,9 +90,9 @@ export function useViewerChainId(): ChainId {
  * by a disconnected user; the connected path should still call wagmi's
  * `switchChain` because the wallet's chain must match what gets signed.
  */
-export function useSetViewerChain(): (chainId: number) => void {
+export function useSetViewerChain(): (chainId: number, opts?: { replace?: boolean }) => void {
   const [, setSearchParams] = useSearchParams()
-  return (chainId: number) => {
+  return (chainId, opts) => {
     const slug = SLUG_BY_CHAIN[chainId]
     if (!slug) return
     setSearchParams(
@@ -100,7 +100,7 @@ export function useSetViewerChain(): (chainId: number) => void {
         prev.set('chain', slug)
         return prev
       },
-      { replace: false },
+      { replace: opts?.replace ?? false },
     )
   }
 }

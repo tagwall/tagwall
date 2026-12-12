@@ -27,7 +27,8 @@ not_found_handling = "single-page-application"
 # /replay: the Worker adds per-link preview tags (og:image) to the prerendered
 # page; ~1 request per direct load or link-preview fetch, none for in-app
 # navigation.
-run_worker_first = ["/api/*", "/ops", "/ops/*", "/replay"]
+# /d/*: the same, for shared drawing links (GitLab #5).
+run_worker_first = ["/api/*", "/ops", "/ops/*", "/replay", "/d/*"]
 
 # Per-chain paint snapshots, built incrementally by the cron below and served
 # at /api/canvas/<chainId>/snapshot. Lets the browser render the historical
@@ -57,6 +58,29 @@ id = "2a4a62f0a5e94d92839be683e4d81443"
 binding = "CLICKS"
 database_name = "tagwall-clicks"
 database_id = "9a4ab6b9-90b3-4058-ae3d-d710c785e8ea"
+
+# Shared drawings (/d/<id>): this table counts new ones and remembers taken-
+# down ids. Same database as the click counts, under its own name so a
+# mirror can have one without the other.
+#
+# Mirror operators: point it at your own D1 database, or drop the block (and
+# ROOMS below). The invite button then says sharing isn't available.
+[[d1_databases]]
+binding = "DRAFTS"
+database_name = "tagwall-clicks"
+database_id = "9a4ab6b9-90b3-4058-ae3d-d710c785e8ea"
+
+# Each shared drawing is a Durable Object holding its pixels and relaying
+# strokes between the people drawing it (DraftRoom in web/worker/index.js).
+# SQLite-backed, the only kind on the free plan. Mirror operators: this needs
+# no ids, so it works as is on your own account.
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "DraftRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DraftRoom"]
 
 # Snapshot builder. Each run advances every chain's scan by a bounded number
 # of subrequests, so a cold backfill converges over successive runs rather

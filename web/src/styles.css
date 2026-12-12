@@ -5467,3 +5467,53 @@ body { margin: 0; background: var(--bg); color: var(--text); }
    Scroll anchoring then scrolls the page by that line's height, which moves
    the wall under the finger mid-drawing. */
 html:has(.canvas-section.is-drawing) { overflow-anchor: none; }
+
+/* ---- Shared drafts (GitLab #5) ---------------------------------------- */
+.pz-plan-how {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--tw-fg-bright);
+}
+.pz-share-note {
+  grid-column: 1 / -1;
+  font-family: var(--tw-mono);
+  font-size: 12px;
+  color: var(--tw-fg-bright);
+}
+.share-draft { display: flex; flex-direction: column; gap: 6px; }
+.share-draft-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.share-draft .pz-tag-btn-secondary { padding: 0 8px; }
+.share-draft-row a.pz-tag-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+.share-draft-url {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  font-family: var(--tw-mono);
+  font-size: 11px;
+  color: var(--tw-fg-bright);
+  background: var(--tw-panel);
+  border: 1px solid var(--tw-line-2);
+  border-radius: 2px;
+}
+.plan-banner .launch-banner-tag { animation: none; }
+.plan-banner .launch-banner-main { cursor: default; }
+.plan-banner-cta {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: #07070b;
+  color: var(--tw-launch, #00C805);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+@media (max-width: 720px) {
+  .plan-banner .launch-banner-tag { display: none; }
+  /* The minimap would sit on top of the piece. */
+  .canvas-section.is-plan .minimap-overlay { display: none; }
+}

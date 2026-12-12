@@ -8,12 +8,15 @@
  *   - /api/tag-image  renders a painted tag (decoded from its paint tx
  *                     calldata) as an upscaled PNG, used to embed the image
  *                     in the paint-alert GitHub Discussions.
+ *   - /api/room       shared drawings, drawn on together over a WebSocket
+ *                     (see the shared drawings section).
  *   - /api/click      counts a confirmed outbound link click (see the click
  *                     counter section at the end of this file).
  *   - /ops            served only to a signed-in operator wallet (see the
  *                     operator sign-in section at the end of this file).
  */
 
+import { DurableObject } from 'cloudflare:workers'
 import { recoverMessageAddress } from 'viem'
 
 const CORS_HEADERS = { 'access-control-allow-origin': '*' }
@@ -143,6 +146,16 @@ export default {
     }
     if (url.pathname === '/api/click') {
       return handleClick(request, env)
+    }
+    const roomMatch = url.pathname.match(/^\/api\/room(?:\/([a-z0-9]{10})(\/image)?)?$/)
+    if (roomMatch) {
+      return handleRoom(request, url, env, ctx, roomMatch[1] ?? null, !!roomMatch[2])
+    }
+    // wrangler.toml routes /d/* here before the asset layer, for the same
+    // reason as /replay: each shared drawing gets its own preview tags.
+    const draftPage = url.pathname.match(/^\/d\/([a-z0-9]{10})\/?$/)
+    if (draftPage) {
+      return handleDraftPage(request, url, env, draftPage[1])
     }
     if (url.pathname === '/api/ops/clicks') {
       return handleClickStats(request, env)
@@ -1436,6 +1449,675 @@ async function handleClickStats(request, env) {
     daily: daily.results,
     links: links.results,
   })
+}
+
+/* ------------------------------------------------------------------ *
+ * Shared drawings (GitLab #5)
+ *
+ * POST   /api/room             {chain,x,y,w,h,px} -> { id }   start one
+ * GET    /api/room/<id>        WebSocket: draw on it together, live (plain
+ *                              GET: whether it exists)
+ * GET    /api/room/<id>/image  link-preview PNG: the drawing on the wall
+ * DELETE /api/room/<id>        operator only: take one down for good
+ * GET    /d/<id>               the page, with preview tags for that drawing
+ *
+ * A shared drawing is a tag nobody has paid for yet. Everyone who opens the
+ * link draws on the same picture, and anyone of them can paint it, paying
+ * for all of it. Each drawing is a Durable Object (DraftRoom below) holding
+ * its pixels and passing every stroke to everyone else in it. Nothing here
+ * touches the chain, and nothing about the people drawing is stored.
+ *
+ * Cost, against the free plan's daily allowances:
+ * - Workers (100,000 a day, shared by the whole account): opening a link is
+ *   2 requests on top of a normal wall view (the page and the WebSocket
+ *   upgrade); a link-preview fetch is the page plus the image, the image
+ *   edge-cached for an hour; starting a drawing is 1.
+ * - Durable Objects (their own 100,000 a day): each page load reads the
+ *   drawing once for its preview tags, each join is 1, and each batch of
+ *   strokes sent in is 1 (Cloudflare bills these at 1 in 20, but count them
+ *   whole). Browsers batch strokes, a few a second while somebody
+ *   is drawing, and an idle room hibernates, so open tabs cost nothing.
+ *   Rows written (also 100,000 a day): at most 1 per room every 3 seconds
+ *   while somebody draws.
+ * - Caps: 20 people in a room, 8 messages a second each, 1,000 pixel changes
+ *   a message, 4,000 messages a room a day (then it's read-only until
+ *   tomorrow), 500 new drawings a day overall, 20 an hour from one address.
+ *   One paint holds the drawing still for 3 minutes at most, not renewable,
+ *   a room pauses 4 times an hour at most (2 for one address),
+ *   and "it was painted" is passed on once in 30 seconds at most.
+ *
+ * Unlike a paint, a drawing sits on this site's own server, so it can be
+ * taken down: DELETE wipes it and keeps its id blocked.
+ *
+ * Mirror operators: without the ROOMS and DRAFTS bindings these answer 503
+ * and the frontend says sharing isn't available. Everything else works.
+ * ------------------------------------------------------------------ */
+
+/** Same cap as the frontend's MAX_STAMP_SIDE. */
+const MAX_DRAFT_SIDE = 100
+/** 100 x 100 pixels x 4 bytes, base64'd, plus the JSON around it. */
+const MAX_DRAFT_BODY = 60_000
+/** New drawings accepted per day, over everyone. A flood stops here. */
+const MAX_DRAFTS_PER_DAY = 500
+/** New drawings per hour from one address. Held in memory only, so it
+ *  resets with the isolate and is never stored. */
+const MAX_DRAFTS_PER_IP_HOUR = 20
+/** Drawings nobody has touched in this long are dropped. */
+const DRAFT_TTL_SECONDS = 180 * DAY
+const DRAFT_CACHE = 'public, max-age=3600'
+
+let roomsSchemaReady = false
+async function ensureRoomsSchema(db) {
+  if (roomsSchemaReady) return
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS rooms (
+         id TEXT PRIMARY KEY,
+         chain TEXT NOT NULL,
+         created INTEGER NOT NULL,
+         blocked INTEGER NOT NULL DEFAULT 0
+       )`,
+    ),
+    db.prepare('CREATE INDEX IF NOT EXISTS rooms_created ON rooms (created)'),
+  ])
+  roomsSchemaReady = true
+}
+
+function draftJson(body, status = 200, cache = 'no-store') {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': cache },
+  })
+}
+
+function roomStub(env, id) {
+  return env.ROOMS.get(env.ROOMS.idFromName(id))
+}
+
+/** The drawing as {chain,x,y,w,h,px}, or null if there isn't one. */
+async function readRoom(env, id) {
+  if (!env.ROOMS) return null
+  const res = await roomStub(env, id).fetch('https://room/state')
+  return res.ok ? res.json() : null
+}
+
+async function handleRoom(request, url, env, ctx, id, wantsImage) {
+  if (!env.ROOMS || !env.DRAFTS) return draftJson({ error: 'sharing is not set up on this site' }, 503)
+  try {
+    if (!id) {
+      if (request.method !== 'POST') return draftJson({ error: 'method not allowed' }, 405)
+      return await createRoom(request, env)
+    }
+    if (request.method === 'DELETE' && !wantsImage) return await removeRoom(request, url, env, id)
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return draftJson({ error: 'method not allowed' }, 405)
+    }
+    if (wantsImage) return await handleRoomImage(url, env, ctx, id)
+    // Without an upgrade: whether there's a drawing here at all, which a
+    // browser can't tell from a socket that didn't open.
+    if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+      const room = await readRoom(env, id)
+      return room ? draftJson({ chain: room.chain }) : draftJson({ error: 'not found' }, 404)
+    }
+    // Only this site's own pages may join: another site can't open a
+    // socket here on a visitor's behalf.
+    const origin = request.headers.get('origin')
+    if (origin && origin !== url.origin) return draftJson({ error: 'forbidden' }, 403)
+    return roomStub(env, id).fetch(request)
+  } catch (err) {
+    console.error('room request failed', err)
+    return draftJson({ error: 'something went wrong' }, 500)
+  }
+}
+
+/** Recent creation times per client address. Best effort, per isolate. */
+const draftPosts = new Map()
+function draftRateLimited(ip) {
+  if (!ip) return false
+  const now = Date.now()
+  const recent = (draftPosts.get(ip) ?? []).filter((t) => now - t < 3_600_000)
+  if (recent.length >= MAX_DRAFTS_PER_IP_HOUR) return true
+  recent.push(now)
+  if (draftPosts.size > 5_000) draftPosts.clear()
+  draftPosts.set(ip, recent)
+  return false
+}
+
+/** A validated starting picture from a POST body, or null. */
+function parseDraft(body) {
+  if (!body || typeof body.chain !== 'string' || !Object.hasOwn(CANVAS_BY_CHAIN, body.chain) || typeof body.px !== 'string') return null
+  const { x, y, w, h } = body
+  if (![x, y, w, h].every(Number.isInteger)) return null
+  if (w < 1 || h < 1 || w > MAX_DRAFT_SIDE || h > MAX_DRAFT_SIDE) return null
+  if (x < 0 || y < 0 || x + w > WALL_W || y + h > WALL_H) return null
+  let colors
+  try {
+    colors = uint32FromBase64(body.px)
+  } catch {
+    return null
+  }
+  if (colors.length !== w * h) return null
+  const pixels = new Map()
+  for (let i = 0; i < colors.length; i++) {
+    const c = colors[i]
+    if (c === TRANSPARENT) continue
+    if (c > 0xffffff) return null
+    const dx = i % w
+    pixels.set((y + (i - dx) / w) * WALL_W + x + dx, c)
+  }
+  if (pixels.size === 0) return null
+  return { chain: body.chain, pixels }
+}
+
+/** Ten random characters, no look-alikes. */
+function newRoomId() {
+  const alphabet = 'abcdefghijkmnpqrstuvwxyz23456789' // 32 letters, no l/o/0/1
+  const bytes = crypto.getRandomValues(new Uint8Array(10))
+  let id = ''
+  for (const b of bytes) id += alphabet[b & 31]
+  return id
+}
+
+async function createRoom(request, env) {
+  // A cross-site page can't send this type without a preflight, which is
+  // never answered, so only this site's own pages can start drawings.
+  if (!(request.headers.get('content-type') || '').startsWith('application/json')) {
+    return draftJson({ error: 'expected json' }, 415)
+  }
+  if (Number(request.headers.get('content-length')) > MAX_DRAFT_BODY) return draftJson({ error: 'too large' }, 413)
+  const text = await request.text()
+  if (text.length > MAX_DRAFT_BODY) return draftJson({ error: 'too large' }, 413)
+  const draft = parseDraft(safeParse(text))
+  if (!draft) return draftJson({ error: 'not a valid drawing' }, 400)
+  if (draftRateLimited(request.headers.get('cf-connecting-ip'))) {
+    return draftJson({ error: 'too many links for now, try again in an hour' }, 429)
+  }
+
+  const db = env.DRAFTS
+  await ensureRoomsSchema(db)
+  const now = Math.floor(Date.now() / 1000)
+  const today = await db.prepare('SELECT COUNT(*) AS n FROM rooms WHERE created > ?1').bind(now - DAY).first()
+  if (today.n >= MAX_DRAFTS_PER_DAY) return draftJson({ error: 'too many links today, try again tomorrow' }, 429)
+  const id = newRoomId()
+  await db.batch([
+    db.prepare('INSERT INTO rooms (id, chain, created) VALUES (?1, ?2, ?3)').bind(id, draft.chain, now),
+    // Rows only count new drawings and remember taken-down ids; the
+    // drawings themselves expire in their own rooms.
+    db.prepare('DELETE FROM rooms WHERE created < ?1 AND blocked = 0').bind(now - DRAFT_TTL_SECONDS),
+  ])
+  const res = await roomStub(env, id).fetch('https://room/init', {
+    method: 'POST',
+    body: JSON.stringify({ chain: draft.chain, p: [...draft.pixels] }),
+  })
+  if (!res.ok) return draftJson({ error: 'something went wrong' }, 500)
+  return draftJson({ id }, 201)
+}
+
+/** Take a drawing down. Its id stays blocked, here and in the room. */
+async function removeRoom(request, url, env, id) {
+  const auth = request.headers.get('authorization') ?? ''
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+  const allowed =
+    !!env.OPS_TOKEN && (sameToken(token, env.OPS_TOKEN) || (await opsSessionAddress(request, env)) !== null)
+  if (!allowed) return draftJson({ error: 'unauthorized' }, 401)
+  await ensureRoomsSchema(env.DRAFTS)
+  await env.DRAFTS.prepare('UPDATE rooms SET blocked = 1 WHERE id = ?1').bind(id).run()
+  const res = await roomStub(env, id).fetch('https://room/wipe', { method: 'POST' })
+  await caches.default.delete(new Request(`${url.origin}/api/room/${id}/image`))
+  return res.ok ? draftJson({ removed: id }) : draftJson({ error: 'not found' }, 404)
+}
+
+/** The stretch of wall a preview shows: the drawing with room around it,
+ *  in the preview's own shape, kept inside the wall. */
+function draftPreviewArea(d) {
+  const aw = Math.min(WALL_W, Math.ceil(Math.max(d.w * 1.6, (d.h * 1.6 * OG_W) / OG_H, 60)))
+  const ah = Math.min(WALL_H, Math.ceil((aw * OG_H) / OG_W))
+  const at = (start, size, span, wall) =>
+    Math.min(Math.max(Math.round(start + size / 2 - span / 2), 0), wall - span)
+  return { x: at(d.x, d.w, aw, WALL_W), y: at(d.y, d.h, ah, WALL_H), w: aw, h: ah }
+}
+
+async function handleRoomImage(url, env, ctx, id) {
+  const cacheKey = new Request(`${url.origin}/api/room/${id}/image`)
+  const cache = caches.default
+  const hit = await cache.match(cacheKey)
+  if (hit) return hit
+  const draft = await readRoom(env, id)
+  if (!draft) return new Response('not found', { status: 404 })
+  // The wall as it stands, then the drawing on top as if it were the
+  // newest paint. No snapshot just means the drawing on an empty wall.
+  const snapshot = safeParse((await env.SNAPSHOTS?.get(`snapshot:${draft.chain}`)) ?? '')
+  const regions = [...(snapshot?.regions ?? [])]
+  if (draft.w > 0) regions.push({ x: draft.x, y: draft.y, w: draft.w, h: draft.h, pixels: draft.px })
+  const area = draft.w > 0 ? draftPreviewArea(draft) : { x: 0, y: 0, w: WALL_W, h: WALL_H }
+  const png = await renderReplayPng(regions, area, null)
+  const res = new Response(png, {
+    headers: { 'content-type': 'image/png', 'cache-control': DRAFT_CACHE, ...CORS_HEADERS },
+  })
+  ctx.waitUntil(cache.put(cacheKey, res.clone()))
+  return res
+}
+
+/** index.html with this drawing's own preview tags. Unlisted: the page is
+ *  for whoever was sent the link, so search engines are told to leave it. */
+async function handleDraftPage(request, url, env, id) {
+  const assetRes = await env.ASSETS.fetch(request)
+  const isHtml = assetRes.ok && (assetRes.headers.get('content-type') || '').includes('text/html')
+  if (!isHtml) return assetRes
+  const draft = await readRoom(env, id).catch(() => null)
+  const page = new Response(assetRes.body, assetRes)
+  page.headers.set('x-robots-tag', 'noindex')
+  if (!draft) return page
+  const image = `${url.origin}/api/room/${id}/image`
+  const title = 'draw this with me on the tagwall'
+  const description =
+    `a drawing in progress on the ${REPLAY_CHAIN_NAME[draft.chain]} wall. ` +
+    'open it, draw on it with whoever else is there, and paint it on chain when it looks right.'
+  const tags = [
+    `<meta property="og:image" content="${escAttr(image)}" />`,
+    `<meta property="og:image:width" content="${OG_W}" />`,
+    `<meta property="og:image:height" content="${OG_H}" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:image" content="${escAttr(image)}" />`,
+  ].join('')
+  const setContent = (value) => ({ element(el) { el.setAttribute('content', value) } })
+  return new HTMLRewriter()
+    .on('meta[property="og:title"]', setContent(title))
+    .on('meta[property="og:description"]', setContent(description))
+    .on('meta[property="og:url"]', setContent(`${url.origin}/d/${id}`))
+    .on('meta[name="description"]', setContent(description))
+    .on('head', { element(el) { el.append(tags, { html: true }) } })
+    .transform(page)
+}
+
+/** People in one room at once. */
+const ROOM_MAX_PEOPLE = 20
+/** Messages a room takes in a day, over everyone in it; past this it's
+ *  read-only until 00:00 UTC. */
+const ROOM_MSGS_PER_DAY = 4_000
+/** Per person: a bucket of this many messages, refilled at RATE a second. */
+const ROOM_MSG_BURST = 30
+const ROOM_MSG_RATE = 8
+/** Largest message accepted, in characters. */
+const ROOM_MAX_MSG = 64_000
+/** Pixels saved at most this often while somebody draws. */
+const ROOM_SAVE_MS = 3_000
+/** How long one person's paint holds the drawing still for everyone else.
+ *  It can't be renewed while held, and the same connection must wait
+ *  ROOM_LOCK_COOLDOWN_MS after it ends, so nobody can freeze a drawing. */
+const ROOM_LOCK_MS = 3 * 60_000
+const ROOM_LOCK_COOLDOWN_MS = 2 * 60_000
+/** Pauses a room grants in an hour, over everyone, and to one address.
+ *  Past these a paint still goes ahead, it just doesn't pause the others,
+ *  so reconnecting can't freeze a drawing either: 4 pauses is 12 minutes
+ *  an hour at the very most. */
+const ROOM_LOCKS_PER_HOUR = 4
+const ROOM_LOCKS_PER_IP_HOUR = 2
+/** Pixel changes taken from one message; the rest are refused. */
+const ROOM_MAX_CHANGES = 1_000
+/** "Somebody painted it" passed on at most this often per room. */
+const ROOM_PAINTED_EVERY_MS = 30_000
+
+/** Pixels as 7 bytes each: wall index (4) and colour (3). */
+function packPixels(pixels) {
+  const out = new Uint8Array(pixels.size * 7)
+  let o = 0
+  for (const [i, c] of pixels) {
+    out[o] = i >>> 24
+    out[o + 1] = (i >>> 16) & 255
+    out[o + 2] = (i >>> 8) & 255
+    out[o + 3] = i & 255
+    out[o + 4] = c >>> 16
+    out[o + 5] = (c >>> 8) & 255
+    out[o + 6] = c & 255
+    o += 7
+  }
+  return out
+}
+function unpackPixels(bytes) {
+  const pixels = new Map()
+  for (let o = 0; o + 7 <= bytes.length; o += 7) {
+    const i = ((bytes[o] << 24) | (bytes[o + 1] << 16) | (bytes[o + 2] << 8) | bytes[o + 3]) >>> 0
+    pixels.set(i, (bytes[o + 4] << 16) | (bytes[o + 5] << 8) | bytes[o + 6])
+  }
+  return pixels
+}
+
+function boundsOfPixels(pixels) {
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -1
+  let maxY = -1
+  for (const i of pixels.keys()) {
+    const x = i % WALL_W
+    const y = (i - x) / WALL_W
+    if (x < minX) minX = x
+    if (x > maxX) maxX = x
+    if (y < minY) minY = y
+    if (y > maxY) maxY = y
+  }
+  return maxX < 0 ? null : { minX, minY, maxX, maxY }
+}
+
+/**
+ * One shared drawing. Holds its pixels in memory, saved to its own storage
+ * at most every few seconds, and relays each change to everyone else.
+ * WebSockets are accepted with the hibernation API, so a room nobody is
+ * drawing in sleeps and costs nothing while its tabs stay open.
+ *
+ * Messages are JSON. In: {t:'px', p:[x,y,c, ...]} with c = -1 to erase;
+ * {t:'lock'} as somebody starts paying; {t:'unlock', painted}. Out: 'hello'
+ * on joining (the whole drawing), 'px' (others' changes), 'fix' (the true
+ * value of pixels this person's change was refused for), 'people', 'lock',
+ * 'painted', 'busy' and 'gone'.
+ */
+export class DraftRoom extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env)
+    /** {chain, pixels: Map<index, colour>, active, day, msgs} or null. */
+    this.room = null
+    this.blocked = false
+    this.saveTimer = null
+    /** Message allowance per connection, by connection id. */
+    this.buckets = new Map()
+    this.paintedAt = 0
+    /** When this room last granted pauses, per address. Memory only, so
+     *  addresses are never stored; the room-wide count is room.locks. */
+    this.locksByIp = new Map()
+    ctx.blockConcurrencyWhile(async () => {
+      const saved = await ctx.storage.get('room')
+      if (saved?.blocked) this.blocked = true
+      else if (saved) this.room = { ...saved, pixels: unpackPixels(saved.px), px: undefined }
+    })
+  }
+
+  /** Who holds the drawing still, from the holder's own connection, so it
+   *  survives the room sleeping. */
+  lockHolder() {
+    const now = Date.now()
+    for (const ws of this.ctx.getWebSockets()) {
+      const a = ws.deserializeAttachment()
+      if (a?.lockUntil > now) return a.id
+    }
+    return null
+  }
+
+  people(except) {
+    return this.ctx.getWebSockets().filter((ws) => ws !== except).length
+  }
+
+  broadcast(msg, except) {
+    const text = JSON.stringify(msg)
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except) continue
+      try {
+        ws.send(text)
+      } catch {
+        /* closing; it'll be gone next time */
+      }
+    }
+  }
+
+  scheduleSave() {
+    if (this.saveTimer) return
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null
+      void this.save()
+    }, ROOM_SAVE_MS)
+  }
+
+  async save() {
+    if (!this.room) return
+    const { pixels, ...rest } = this.room
+    await this.ctx.storage.put('room', { ...rest, px: packPixels(pixels) })
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url)
+    if (url.pathname === '/init' && request.method === 'POST') {
+      if (this.room || this.blocked) return new Response('exists', { status: 409 })
+      const body = await request.json()
+      const now = Date.now()
+      this.room = { chain: body.chain, pixels: new Map(body.p), active: now, day: 0, msgs: 0 }
+      await this.save()
+      await this.ctx.storage.setAlarm(now + DRAFT_TTL_SECONDS * 1000)
+      return new Response('ok', { status: 201 })
+    }
+    if (url.pathname === '/wipe' && request.method === 'POST') {
+      const existed = !!this.room
+      this.room = null
+      this.blocked = true
+      clearTimeout(this.saveTimer)
+      this.saveTimer = null
+      await this.ctx.storage.deleteAll()
+      await this.ctx.storage.put('room', { blocked: true })
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.send(JSON.stringify({ t: 'gone' }))
+          ws.close(4404, 'gone')
+        } catch {
+          /* already closed */
+        }
+      }
+      return new Response(existed ? 'ok' : 'not found', { status: existed ? 200 : 404 })
+    }
+    if (url.pathname === '/state') {
+      if (!this.room) return new Response('not found', { status: 404 })
+      const box = boundsOfPixels(this.room.pixels)
+      if (!box) return Response.json({ chain: this.room.chain, x: 0, y: 0, w: 0, h: 0, px: '' })
+      const w = box.maxX - box.minX + 1
+      const h = box.maxY - box.minY + 1
+      const colors = new Array(w * h).fill(TRANSPARENT)
+      for (const [i, c] of this.room.pixels) {
+        const x = i % WALL_W
+        colors[((i - x) / WALL_W - box.minY) * w + (x - box.minX)] = c
+      }
+      return Response.json({ chain: this.room.chain, x: box.minX, y: box.minY, w, h, px: base64FromUint32(colors) })
+    }
+    if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      if (!this.room) return new Response('not found', { status: 404 })
+      const pair = new WebSocketPair()
+      const [client, server] = Object.values(pair)
+      this.ctx.acceptWebSocket(server)
+      if (this.people() > ROOM_MAX_PEOPLE) {
+        server.send(JSON.stringify({ t: 'full' }))
+        server.close(4429, 'full')
+        return new Response(null, { status: 101, webSocket: client })
+      }
+      const id = newRoomId()
+      server.serializeAttachment({ id, ip: request.headers.get('cf-connecting-ip') ?? '' })
+      const p = []
+      for (const [i, c] of this.room.pixels) p.push(i % WALL_W, Math.floor(i / WALL_W), c)
+      server.send(
+        JSON.stringify({ t: 'hello', me: id, chain: this.room.chain, p, people: this.people(), lock: this.lockHolder() }),
+      )
+      this.broadcast({ t: 'people', n: this.people() }, server)
+      return new Response(null, { status: 101, webSocket: client })
+    }
+    return new Response('not found', { status: 404 })
+  }
+
+  /** False once this connection or the room has used its allowance. */
+  allow(ws, me) {
+    const room = this.room
+    const day = Math.floor(Date.now() / 86_400_000)
+    if (room.day !== day) {
+      room.day = day
+      room.msgs = 0
+    }
+    if (++room.msgs > ROOM_MSGS_PER_DAY) return false
+    const now = Date.now()
+    const b = this.buckets.get(me) ?? { tokens: ROOM_MSG_BURST, at: now }
+    b.tokens = Math.min(ROOM_MSG_BURST, b.tokens + ((now - b.at) / 1000) * ROOM_MSG_RATE)
+    b.at = now
+    if (this.buckets.size > 200) this.buckets.clear()
+    this.buckets.set(me, b)
+    if (b.tokens < 1) return false
+    b.tokens -= 1
+    return true
+  }
+
+  async webSocketMessage(ws, message) {
+    if (!this.room || typeof message !== 'string' || message.length > ROOM_MAX_MSG) return
+    const att = ws.deserializeAttachment() ?? {}
+    const me = att.id
+    const msg = safeParse(message)
+    if (!msg || typeof msg.t !== 'string') return
+    if (!this.allow(ws, me)) {
+      ws.send(JSON.stringify({ t: 'busy' }))
+      // The refused change is undone on the sender's screen.
+      if (msg.t === 'px' && Array.isArray(msg.p)) ws.send(JSON.stringify({ t: 'fix', p: this.current(msg.p) }))
+      return
+    }
+    this.scheduleSave()
+
+    if (msg.t === 'px' && Array.isArray(msg.p)) {
+      const holder = this.lockHolder()
+      if (holder && holder !== me) {
+        ws.send(JSON.stringify({ t: 'fix', p: this.current(msg.p) }))
+        return
+      }
+      const { applied, refused } = this.apply(msg.p)
+      if (applied.length) {
+        this.room.active = Date.now()
+        this.broadcast({ t: 'px', p: applied }, ws)
+      }
+      if (refused.length) ws.send(JSON.stringify({ t: 'fix', p: this.current(refused) }))
+      return
+    }
+    if (msg.t === 'lock') {
+      const now = Date.now()
+      const holder = this.lockHolder()
+      const coolingDown = (att.lockUntil ?? 0) + ROOM_LOCK_COOLDOWN_MS > now
+      const hourAgo = now - 3_600_000
+      const roomLocks = (this.room.locks ?? []).filter((t) => t > hourAgo)
+      const ipLocks = (this.locksByIp.get(att.ip) ?? []).filter((t) => t > hourAgo)
+      const overCap = roomLocks.length >= ROOM_LOCKS_PER_HOUR || (att.ip && ipLocks.length >= ROOM_LOCKS_PER_IP_HOUR)
+      if (!holder && !coolingDown && !overCap) {
+        // Saved with the drawing, so the count survives the room sleeping.
+        this.room.locks = [...roomLocks, now]
+        this.scheduleSave()
+        if (att.ip) {
+          if (this.locksByIp.size > 500) this.locksByIp.clear()
+          this.locksByIp.set(att.ip, [...ipLocks, now])
+        }
+        ws.serializeAttachment({ ...att, lockUntil: now + ROOM_LOCK_MS })
+        this.broadcast({ t: 'lock', by: me })
+      } else {
+        ws.send(JSON.stringify({ t: 'lock', by: holder }))
+      }
+      return
+    }
+    if (msg.t === 'unlock') {
+      const now = Date.now()
+      // Only the holder can let go, and only they can say it was painted.
+      if (!(att.lockUntil > now)) return
+      // Ending it early starts the cooldown from now.
+      ws.serializeAttachment({ ...att, lockUntil: now })
+      this.broadcast({ t: 'lock', by: null })
+      if (msg.painted && now - this.paintedAt > ROOM_PAINTED_EVERY_MS) {
+        this.paintedAt = now
+        this.broadcast({ t: 'painted' }, ws)
+      }
+    }
+  }
+
+  /** Each pixel's value now, as [x, y, c] with c = -1 where there's none. */
+  current(p) {
+    const out = []
+    for (let k = 0; k + 2 < p.length && k < 30_000; k += 3) {
+      const x = p[k]
+      const y = p[k + 1]
+      if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= WALL_W || y >= WALL_H) continue
+      out.push(x, y, this.room.pixels.get(y * WALL_W + x) ?? -1)
+    }
+    return out
+  }
+
+  /** Apply [x, y, c, ...]. A new pixel that would stretch the drawing past
+   *  MAX_DRAFT_SIDE either way is refused, like it is on screen. */
+  apply(p) {
+    const pixels = this.room.pixels
+    const applied = []
+    const refused = []
+    let box = boundsOfPixels(pixels)
+    // An erase can shrink the drawing, so the box is measured again before
+    // the next new pixel, but once a message at most: a message alternating
+    // erases and new pixels can't make it rescan the drawing over and over.
+    // After that the box only grows, which at worst refuses a pixel that
+    // would just have fitted.
+    let remeasured = false
+    const end = Math.min(p.length, ROOM_MAX_CHANGES * 3)
+    for (let k = end; k + 2 < p.length; k += 3) refused.push(p[k], p[k + 1], 0)
+    for (let k = 0; k + 2 < end; k += 3) {
+      const x = p[k]
+      const y = p[k + 1]
+      const c = p[k + 2]
+      if (!Number.isInteger(x) || !Number.isInteger(y) || x < 0 || y < 0 || x >= WALL_W || y >= WALL_H) continue
+      const i = y * WALL_W + x
+      if (c === -1) {
+        if (pixels.delete(i)) {
+          applied.push(x, y, -1)
+          if (!remeasured) box = undefined
+        }
+        continue
+      }
+      if (!Number.isInteger(c) || c < 0 || c > 0xffffff) {
+        refused.push(x, y, 0)
+        continue
+      }
+      if (!pixels.has(i)) {
+        if (box === undefined) {
+          box = boundsOfPixels(pixels)
+          remeasured = true
+        }
+        const grown = box
+          ? {
+              minX: Math.min(box.minX, x),
+              maxX: Math.max(box.maxX, x),
+              minY: Math.min(box.minY, y),
+              maxY: Math.max(box.maxY, y),
+            }
+          : { minX: x, maxX: x, minY: y, maxY: y }
+        if (grown.maxX - grown.minX + 1 > MAX_DRAFT_SIDE || grown.maxY - grown.minY + 1 > MAX_DRAFT_SIDE) {
+          refused.push(x, y, 0)
+          continue
+        }
+        box = grown
+      }
+      if (pixels.get(i) === c) continue
+      pixels.set(i, c)
+      applied.push(x, y, c)
+    }
+    return { applied, refused }
+  }
+
+  async webSocketClose(ws) {
+    const att = ws.deserializeAttachment()
+    if (att?.lockUntil > Date.now()) this.broadcast({ t: 'lock', by: null }, ws)
+    this.broadcast({ t: 'people', n: this.people(ws) }, ws)
+    try {
+      ws.close(1000, 'bye')
+    } catch {
+      /* already closed */
+    }
+  }
+
+  async webSocketError(ws) {
+    await this.webSocketClose(ws)
+  }
+
+  /** Drop a drawing nobody has touched in DRAFT_TTL_SECONDS. */
+  async alarm() {
+    if (!this.room) return
+    const due = this.room.active + DRAFT_TTL_SECONDS * 1000
+    if (Date.now() < due) {
+      await this.ctx.storage.setAlarm(due)
+      return
+    }
+    this.room = null
+    await this.ctx.storage.deleteAll()
+  }
 }
 
 /* ------------------------------------------------------------------ *

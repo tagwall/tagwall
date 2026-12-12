@@ -1,11 +1,11 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import { formatEther, isAddress, getAddress } from 'viem'
 import type { Address } from 'viem'
-import { useAccount, useChains } from 'wagmi'
+import { useAccount, useChains, useSwitchChain } from 'wagmi'
 
-import { useViewerChainId } from '../lib/viewerChain'
+import { useSetViewerChain, useViewerChainId } from '../lib/viewerChain'
 
 import { ActivityFeed } from '../components/ActivityFeed'
 import { Leaderboard, useLinkUrls } from '../components/Leaderboard'
@@ -19,8 +19,10 @@ import { OutboundLinkModal } from '../components/OutboundLinkModal'
 import { FounderClaimPrompt } from '../components/FounderClaimPrompt'
 import { DrawTools } from '../components/DrawTools'
 import { PaintControls } from '../components/PaintControls'
+import { PlanBanner } from '../components/PlanBanner'
 import { SpotDialog } from '../components/SpotDialog'
 import { useCanvasDeployed } from '../hooks/useCanvasDeployed'
+import { connectErrorText, useConnectWallet } from '../hooks/useConnectWallet'
 import { useCanvasHeader } from '../hooks/useCanvasHeader'
 import { useDebounced } from '../hooks/useDebounced'
 import { useGenesisLeft } from '../hooks/useGenesisLeft'
@@ -32,16 +34,31 @@ import { usePixelInfo } from '../hooks/usePixelInfo'
 import { useWindowDragUpload } from '../hooks/useWindowDragUpload'
 import type { PixelInfo } from '../hooks/usePixelInfo'
 import { useDraftQuote } from '../hooks/useQuote'
+import { useDraftRoom } from '../hooks/useDraftRoom'
 import {
+  TILE_SIZE,
+  tileKey,
   tilesForRect,
   useTilePixels,
   type TileCoord,
 } from '../hooks/useTilePixels'
 import { chainPixelCap } from '../lib/chainCaps'
+import { chunkDraft } from '../lib/chunkDraft'
+import { countStatus, DONE, LEFT, leftColors, pieceStatus } from '../lib/sharedDraft'
 import { colorToHex, formatCost } from '../lib/format'
 import { MAX_ZOOM } from '../lib/zoom'
 
 const MAJOR_GRIDLINE_EVERY = 100
+
+/** The first of a run of lists with the same items, so it can be a hook
+ *  dependency. Kept in state and updated while rendering, React's pattern
+ *  for state that follows a prop. */
+function useSameList<T>(list: T[]): T[] {
+  const [kept, setKept] = useState(list)
+  const same = kept.length === list.length && kept.every((v, i) => v === list[i])
+  if (!same) setKept(list)
+  return same ? kept : list
+}
 const MINOR_GRIDLINE_EVERY = 50
 // Two-tier grid on the near-black canvas (#0b0b10): a light hairline every
 // 50px, and an ever-so-slightly darker one every 100px so the lattice reads
@@ -312,7 +329,11 @@ function CanvasView({
   const allLinkIds = useMemo(() => regions?.map((r) => r.linkId) ?? EMPTY_LINK_IDS, [regions])
   const linkUrls = useLinkUrls(allLinkIds)
 
+  // Passes this visitor's strokes on to a shared drawing's room; set below
+  // once they're drawing in one.
+  const roomSendRef = useRef<((changes: number[]) => void) | null>(null)
   const paint = usePaintDraft({
+    onDrawChange: (changes) => roomSendRef.current?.(changes),
     canvasWidth,
     canvasHeight,
     maxStampSide: MAX_STAMP_SIDE,
@@ -346,8 +367,6 @@ function CanvasView({
     // the current draft at least once.
     setDraftTouched(false)
   }, [draftName])
-  const quote = useDraftQuote(paint.draft)
-  const drawnDraft = paint.draft?.kind === 'drawn'
   // Last pixel of the mouse stroke in progress, null when not stroking.
   const strokeRef = useRef<{ x: number; y: number } | null>(null)
   const submit = usePaintSubmitBatch()
@@ -360,7 +379,9 @@ function CanvasView({
   // the empty-state tile and the canvas overlay can react. Per
   // docs/design_handoff_upload_tile, the canvas itself is a valid drop
   // target during drag — not just the tile in Zone 1.
-  const dragUpload = useWindowDragUpload({ onFile: paint.load })
+  // On a shared drawing a dropped file would replace it for this visitor
+  // only, so it's ignored there.
+  const dragUpload = useWindowDragUpload({ onFile: (f) => (draftId ? undefined : paint.load(f)) })
   // Native-token ticker for the currently-selected chain. Derived from
   // the chain picker's selection rather than the connected wallet, so
   // the cost line shows the right ticker ("PLS", "ETH", etc.) even
@@ -372,6 +393,54 @@ function CanvasView({
   const activeChain = chains.find((c) => c.id === chainId)
   const nativeSymbol = activeChain?.nativeCurrency.symbol ?? 'native'
   const genesisLeft = useGenesisLeft(chainId)
+
+  // A shared drawing (/d/<id>, GitLab #5): everyone who opens the link
+  // draws on it together, live, and any of them can paint it.
+  const { draftId } = useParams()
+  const navigate = useNavigate()
+  const location = useLocation()
+  const setViewerChain = useSetViewerChain()
+  const { switchChain } = useSwitchChain()
+  const wallet = useConnectWallet()
+  // The drawing as its room last sent it (canvas index → colour), until the
+  // visitor is on its wall and it becomes their drawing.
+  const roomPixelsRef = useRef<Map<number, number>>(new Map())
+  const roomStartedRef = useRef(false)
+  const [roomStarted, setRoomStarted] = useState(false)
+  const room = useDraftRoom(draftId, {
+    onHello: (_chain, p) => {
+      const next = new Map<number, number>()
+      for (let k = 0; k + 2 < p.length; k += 3) next.set(p[k + 1] * canvasWidth + p[k], p[k + 2])
+      roomPixelsRef.current = next
+      // Back after a dropped connection: catch up in place.
+      if (roomStartedRef.current) paint.replaceDrawing(next)
+    },
+    onChange: (p) => {
+      const m = roomPixelsRef.current
+      for (let k = 0; k + 2 < p.length; k += 3) {
+        const idx = p[k + 1] * canvasWidth + p[k]
+        if (p[k + 2] < 0) m.delete(idx)
+        else m.set(idx, p[k + 2])
+      }
+      if (roomStartedRef.current) paint.applyRemote(p)
+    },
+    onPainted: () => void burstRefresh(),
+  })
+  // A dropped connection keeps the drawing on screen while it reconnects.
+  const roomOnWall =
+    !!draftId && room.chainId === chainId && (room.status === 'open' || room.status === 'connecting')
+  const leavePiece = useCallback(
+    () => navigate({ pathname: '/', search: location.search }),
+    [navigate, location.search],
+  )
+  // Take a visitor with no wallet to the right wall, once; after that the
+  // chain picker is theirs and the banner offers the way back.
+  const chainSetForRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!draftId || room.chainId === null || chainSetForRef.current === draftId) return
+    chainSetForRef.current = draftId
+    if (!isConnected && room.chainId !== chainId) setViewerChain(room.chainId, { replace: true })
+  }, [draftId, room.chainId, isConnected, chainId, setViewerChain])
   // Painting requires the wallet's REAL chain (useAccount().chainId, not
   // wagmi's clamped useChainId) to be a configured chain AND to match the
   // viewer chain the quote was priced on. usePaintSubmitBatch re-asserts
@@ -443,13 +512,25 @@ function CanvasView({
     queryClient.invalidateQueries({ queryKey: ['leaderboard-pixels'] })
   }, [queryClient])
 
+  // A shared drawing stays up after it's painted, for everyone to carry on
+  // with; what was just paid for counts as on the wall straight away, as
+  // public RPCs can lag a block or two behind.
+  const roomPaidRef = useRef<ReadonlyMap<number, number>>(new Map())
+  const [justPainted, setJustPainted] = useState<ReadonlyMap<number, number> | null>(null)
+  useEffect(() => {
+    if (!justPainted) return
+    const id = window.setTimeout(() => setJustPainted(null), 20_000)
+    return () => window.clearTimeout(id)
+  }, [justPainted])
+
   // On successful submit, surface a popover + clear the draft (removes
   // the overlay preview + resize handles) + auto-refresh the canvas so the
   // new tag reveals itself without the user touching the refresh button.
   useEffect(() => {
     if (submit.status !== 'success' || !submit.hash) return
     setSuccessToast(submit.hash)
-    paint.clear()
+    if (roomStartedRef.current) setJustPainted(roomPaidRef.current)
+    else paint.clear()
     submit.reset()
     void burstRefresh()
     const timer = setTimeout(dismissSuccessToast, 6000)
@@ -551,7 +632,118 @@ function CanvasView({
     }
   }, [canvasWidth, canvasHeight, zoom])
 
-  const tilePixels = useTilePixels(visibleTiles, regions, canvasWidth, canvasHeight)
+  // Pixels of a shared drawing already on the wall cost nothing, which is
+  // read off the wall's tiles, so those load even while scrolled away.
+  const roomDraft = roomStarted && paint.drawing ? paint.draft : null
+  const roomTiles = useMemo(
+    () => (roomDraft ? tilesForRect(roomDraft.x, roomDraft.y, roomDraft.w, roomDraft.h, canvasWidth, canvasHeight) : []),
+    [roomDraft, canvasWidth, canvasHeight],
+  )
+  const wantedTiles = useMemo(() => {
+    if (roomTiles.length === 0) return visibleTiles
+    const seen = new Set(visibleTiles.map((t) => tileKey(t.tx, t.ty)))
+    return [...visibleTiles, ...roomTiles.filter((t) => !seen.has(tileKey(t.tx, t.ty)))]
+  }, [visibleTiles, roomTiles])
+  const tilePixels = useTilePixels(wantedTiles, regions, canvasWidth, canvasHeight)
+  // The map is rebuilt every render, but a tile's buffer only changes with
+  // its pixels; key the sums below on the buffers.
+  const roomBufs = useSameList(roomTiles.map((t) => tilePixels.get(tileKey(t.tx, t.ty))?.data?.colors))
+  const roomInfo = useMemo(() => {
+    if (!roomDraft) return null
+    const byTile = new Map(roomTiles.map((t, i) => [tileKey(t.tx, t.ty), roomBufs[i]]))
+    const status = pieceStatus(roomDraft, (x, y) => {
+      const paid = justPainted?.get(y * canvasWidth + x)
+      if (paid !== undefined) return paid
+      const tx = Math.floor(x / TILE_SIZE)
+      const ty = Math.floor(y / TILE_SIZE)
+      const tileW = Math.min(TILE_SIZE, canvasWidth - tx * TILE_SIZE)
+      // 0 is unpainted; a painted pixel carries a marker bit above its colour.
+      const v = byTile.get(tileKey(tx, ty))?.[(y - ty * TILE_SIZE) * tileW + (x - tx * TILE_SIZE)]
+      return v ? v & 0xffffff : null
+    })
+    const left = countStatus(status, LEFT)
+    return {
+      draft: { ...roomDraft, name: 'shared drawing', colors: leftColors(roomDraft, status) },
+      left,
+      total: left + countStatus(status, DONE),
+      ready: roomBufs.every(Boolean),
+    }
+  }, [roomDraft, roomTiles, roomBufs, justPainted, canvasWidth])
+
+  // What the paint panel works on. A shared drawing is priced and painted
+  // without the pixels already on the wall.
+  const draft = roomInfo?.draft ?? paint.draft
+  const quote = useDraftQuote(draft, { shared: roomStarted })
+  const drawnDraft = draft?.kind === 'drawn'
+  const roomTxCount = useMemo(
+    () => (roomInfo ? chunkDraft(roomInfo.draft, effectiveMaxPixels).length : null),
+    [roomInfo, effectiveMaxPixels],
+  )
+
+  // Join the drawing once its room has answered and this is its wall; drop
+  // it on leaving, or if it's taken away.
+  useEffect(() => {
+    if (roomOnWall && !roomStartedRef.current) {
+      roomStartedRef.current = true
+      setRoomStarted(true)
+      paint.startDrawing(new Map(roomPixelsRef.current))
+      submit.reset()
+      // Open it filling a good part of the view.
+      let minX = Infinity
+      let minY = Infinity
+      let maxX = -1
+      let maxY = -1
+      for (const idx of roomPixelsRef.current.keys()) {
+        const x = idx % canvasWidth
+        const y = (idx - x) / canvasWidth
+        minX = Math.min(minX, x)
+        maxX = Math.max(maxX, x)
+        minY = Math.min(minY, y)
+        maxY = Math.max(maxY, y)
+      }
+      if (maxX < 0) return
+      const w = Math.max(maxX - minX + 1, 24)
+      const h = Math.max(maxY - minY + 1, 24)
+      const fit = Math.min((0.55 * canvasWidth) / w, (0.55 * canvasHeight) / h)
+      setZoom(Math.max(1, Math.min(MAX_ZOOM, fit)))
+      const cx = (minX + maxX + 1) / 2
+      const cy = (minY + maxY + 1) / 2
+      window.setTimeout(() => {
+        const scroller = canvasScrollRef.current
+        const stack = canvasStackRef.current
+        if (!scroller || !stack) return
+        const sr = stack.getBoundingClientRect()
+        scroller.scrollTo({
+          left: Math.max(0, (cx / canvasWidth) * sr.width - scroller.clientWidth / 2),
+          top: Math.max(0, (cy / canvasHeight) * sr.height - scroller.clientHeight / 2),
+        })
+      }, 150)
+    } else if (!roomOnWall && roomStartedRef.current) {
+      roomStartedRef.current = false
+      setRoomStarted(false)
+      setJustPainted(null)
+      paint.clear()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomOnWall])
+  useEffect(() => {
+    roomSendRef.current = roomStarted ? room.send : null
+  }, [roomStarted, room.send])
+  // Somebody else paying, or the room out of messages for today: hands off.
+  const roomFrozen = roomStarted && (room.lockedByOther || room.busy)
+
+  // Hold the drawing still for everyone else while this visitor pays, and
+  // let go when the paint lands or doesn't.
+  const roomLockedRef = useRef(false)
+  useEffect(() => {
+    if (!roomLockedRef.current) return
+    if (submit.status === 'success' || submit.status === 'error' || submit.status === 'idle') {
+      roomLockedRef.current = false
+      room.unlock(submit.status === 'success')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [submit.status])
+
   // Loading = any visible tile hasn't resolved yet. `isLoading` from
   // react-query is only true during an active fetch; for disabled
   // queries (regions not yet available, publicClient not yet resolved)
@@ -825,6 +1017,7 @@ function CanvasView({
       const cell = eventToCell(e)
       if (!cell) return
       setHover(cell)
+      if (roomFrozen) return
       const last = strokeRef.current
       if (last && (e.buttons & 1) === 1 && (last.x !== cell.x || last.y !== cell.y)) {
         paint.drawAt(lineCells(last, cell))
@@ -870,7 +1063,7 @@ function CanvasView({
       // A click, a tap (touch screens send mousedown after the tap) or the
       // start of a mouse stroke. Touch panning sends no mouse events, so
       // scrolling the zoomed wall never draws.
-      if (e.button !== 0) return
+      if (e.button !== 0 || roomFrozen) return
       const cell = eventToCell(e)
       if (!cell) return
       e.preventDefault()
@@ -920,7 +1113,7 @@ function CanvasView({
   function onClickPixel(e: React.MouseEvent<HTMLCanvasElement>) {
     // Ignore clicks while drawing (mousedown did the work) or while placing
     // / dragging / resizing a draft.
-    if (paint.drawing || paint.draft || dragOffset || resizing) return
+    if (paint.drawing || draft || dragOffset || resizing) return
     if (linkUrl) {
       setOutboundUrl(linkUrl)
       return
@@ -999,11 +1192,11 @@ function CanvasView({
   }
 
   return (
-    <section className={`canvas-section${paint.drawing ? ' is-drawing' : ''}`} data-mobile-tab={mobileTab}>
+    <section className={`canvas-section${paint.drawing ? ' is-drawing' : ''}${roomStarted ? ' is-plan' : ''}`} data-mobile-tab={mobileTab}>
       {/* New-chain launch announcement. Sits at the very top; self-hides
           after the launch window, on dismiss, or when already viewing the
           launched chain (see LaunchBanner + lib/launch.ts). */}
-      <LaunchBanner />
+      {!draftId && <LaunchBanner />}
       {/* Stock-ticker-style scroller of the top leaderboard entries.
           Rendered here (not in AppLayout) so it can receive the
           `regions` prop that HomePage already owns from its single
@@ -1016,28 +1209,63 @@ function CanvasView({
         onRequestOutbound={setOutboundUrl}
         linkUrlsOverride={linkUrls}
       />
+      {/* A shared drawing's status sits right above the wall it's about. */}
+      {draftId && (
+        <PlanBanner
+          status={room.status}
+          otherChain={
+            room.chainId !== null && room.chainId !== chainId
+              ? {
+                  name: chains.find((c) => c.id === room.chainId)?.name ?? 'another',
+                  onSwitch: () =>
+                    isConnected
+                      ? switchChain({ chainId: room.chainId as typeof chainId })
+                      : setViewerChain(room.chainId!),
+                }
+              : null
+          }
+          people={room.people}
+          lockedByOther={room.lockedByOther}
+          busy={room.busy}
+          finished={!!roomInfo && roomInfo.ready && roomInfo.total > 0 && roomInfo.left === 0}
+          onClose={leavePiece}
+        />
+      )}
       <div className="canvas-wrap">
         <div className="canvas-col">
         <div data-mobile-panel="paint" className={`mobile-panel-wrap${paintGlow ? ' paint-glow' : ''}`}>
           <PaintControls
-            draft={paint.draft}
+            draft={draft}
             error={paint.error}
-            pixelCount={paint.pixelCount}
+            pixelCount={roomInfo ? roomInfo.left : paint.pixelCount}
+            chunkCountOverride={roomTxCount}
+            room={
+              roomInfo && {
+                total: roomInfo.total,
+                left: roomInfo.left,
+                ready: roomInfo.ready,
+                people: room.people,
+                lockedByOther: room.lockedByOther,
+              }
+            }
+            canInvite
             maxPixelsPerTx={effectiveMaxPixels}
             maxStampSide={MAX_STAMP_SIDE}
             maxWidth={paint.maxWidth}
             onLoad={paint.load}
             onResize={paint.resize}
             onClear={() => {
-              // × on a drawing empties it and keeps drawing; anything else
-              // (an image, or leaving drawing) clears the panel.
-              if (paint.drawing && paint.draft) paint.clearDrawing()
+              // × on a shared drawing leaves it; on a drawing it empties it
+              // and keeps drawing; anything else (an image, or leaving
+              // drawing) clears the panel.
+              if (roomStarted) leavePiece()
+              else if (paint.drawing && paint.draft) paint.clearDrawing()
               else paint.clear()
               submit.reset()
             }}
             quoteTotal={quote.total}
             quoteLoading={quote.isLoading}
-            quoteStale={quote.isStale}
+            quoteStale={quote.isStale || (roomInfo !== null && !roomInfo.ready)}
             draw={{
               active: paint.drawing,
               color: paint.drawColor,
@@ -1054,10 +1282,22 @@ function CanvasView({
             submitError={submit.decodedError?.friendly ?? null}
             txHash={submit.hash ?? undefined}
             onSubmit={async ({ link, referrer, maxTotalCost, value, reserveMultiplierBps, skipUnchanged }) => {
-              if (!paint.draft) return
+              if (!draft) return
+              if (roomInfo) {
+                const paid = new Map<number, number>()
+                const d = roomInfo.draft
+                d.colors.forEach((c, i) => {
+                  if (c === 0xffffffff) return
+                  const dx = i % d.w
+                  paid.set((d.y + (i - dx) / d.w) * canvasWidth + d.x + dx, c)
+                })
+                roomPaidRef.current = paid
+                room.lock()
+                roomLockedRef.current = true
+              }
               try {
                 await submit.submit({
-                  draft: paint.draft,
+                  draft,
                   link,
                   referrer,
                   maxTotalCost,
@@ -1072,6 +1312,15 @@ function CanvasView({
             }}
             batchProgress={submit.progress}
             canAtomicBatch={submit.canAtomicBatch}
+            connect={
+              isConnected || !wallet.canConnect
+                ? undefined
+                : {
+                    onConnect: () => void wallet.connect(),
+                    busy: wallet.isPending,
+                    error: connectErrorText(wallet.error),
+                  }
+            }
             disabledReason={
               !isConnected
                 ? 'Connect your wallet to paint.'
@@ -1086,7 +1335,7 @@ function CanvasView({
             defaultReferrer={sharedReferrer}
             nativeSymbol={nativeSymbol}
             connectedAddress={connectedAddress}
-            isDragging={dragUpload.isDragging && !paint.draft}
+            isDragging={dragUpload.isDragging && !draft}
             dragFileHint={dragUpload.fileHint}
             chainId={chainId}
             zoom={zoom}
@@ -1157,7 +1406,7 @@ function CanvasView({
               className="tagwall-canvas overlay"
               aria-hidden
             />
-            {!paint.draft && pickedSpot && (
+            {!draft && pickedSpot && (
               <div
                 className="spot-marker"
                 style={{
@@ -1187,14 +1436,14 @@ function CanvasView({
                 aria-hidden
               />
             )}
-            {paint.draft && (
+            {draft && (
               <div
                 className={`draft-outline${drawnDraft ? ' is-drawn' : ''}`}
                 style={{
-                  left: `${(paint.draft.x / canvasWidth) * 100}%`,
-                  top: `${(paint.draft.y / canvasHeight) * 100}%`,
-                  width: `${(paint.draft.w / canvasWidth) * 100}%`,
-                  height: `${(paint.draft.h / canvasHeight) * 100}%`,
+                  left: `${(draft.x / canvasWidth) * 100}%`,
+                  top: `${(draft.y / canvasHeight) * 100}%`,
+                  width: `${(draft.w / canvasWidth) * 100}%`,
+                  height: `${(draft.h / canvasHeight) * 100}%`,
                 }}
                 aria-hidden
               >
@@ -1202,8 +1451,8 @@ function CanvasView({
                   <span className="draft-outline-label">Drag to move</span>
                 )}
                 <span className="draft-coord">
-                  {paint.draft.x}, {paint.draft.y}
-                  <span className="draft-coord-size">{paint.draft.w}×{paint.draft.h}</span>
+                  {draft.x}, {draft.y}
+                  <span className="draft-coord-size">{draft.w}×{draft.h}</span>
                 </span>
               </div>
             )}
@@ -1258,7 +1507,7 @@ function CanvasView({
             regions={regions}
             canvasWidth={canvasWidth}
             canvasHeight={canvasHeight}
-            draft={paint.draft ? { x: paint.draft.x, y: paint.draft.y, w: paint.draft.w, h: paint.draft.h } : null}
+            draft={draft ? { x: draft.x, y: draft.y, w: draft.w, h: draft.h } : null}
             zoom={zoom}
             scrollContainerRef={canvasScrollRef}
             stackRef={canvasStackRef}
@@ -1411,7 +1660,7 @@ function CanvasView({
           while the user is placing / dragging / resizing a draft stamp
           (the placement UX shouldn't fight with the inspector), and while
           the spot card is open: on a phone it covered the card's buttons. */}
-      {cursorClient && hover && !paint.draft && !paint.drawing && !spotDialogOpen && (
+      {cursorClient && hover && !draft && !paint.drawing && !spotDialogOpen && (
         <PixelHoverTooltip
           anchor={{ ...cursorClient, x: hover.x, y: hover.y }}
           info={info}
