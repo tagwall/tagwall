@@ -775,6 +775,10 @@ export function PaintControls({
             </label>
             )}
             {drawnDraft && error && <span className="paint-err">{error}</span>}
+            {/* Inviting others belongs with the picture it shares. */}
+            {canInvite && chainId !== null && (
+              <ShareDraft draft={draft} chainId={chainId} address={connectedAddress} inRoom={room !== null} />
+            )}
           </div>
 
           {/* Zone 2 — Metadata. LINK + REFERRER inline rows with left-label pill. */}
@@ -919,9 +923,6 @@ export function PaintControls({
               >
                 {statusLine.text}
               </div>
-            )}
-            {canInvite && chainId !== null && (
-              <ShareDraft draft={draft} chainId={chainId} address={connectedAddress} inRoom={room !== null} />
             )}
             {/* HyperEVM (chain 999): paints over the small-block limit need
                 "big blocks" enabled on the wallet (a one-time HyperCore
