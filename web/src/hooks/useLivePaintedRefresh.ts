@@ -14,8 +14,12 @@ const STAMP_POLL_MS = 15_000
 
 // Periodic backstop re-scan interval. The stampCount poll above catches new
 // paints; this only covers the case where the RPC dropped a log out of a
-// scan. Gentle on purpose, and guarded so it never overlaps an in-flight scan.
-const PERIODIC_REFRESH_MS = 90_000
+// scan. The scan's getLogs goes through the Worker proxy, so it is 5 minutes
+// (the floor for polling through a Worker), skipped while the tab is hidden,
+// and guarded so it never overlaps an in-flight scan. At 90 s and running in
+// hidden tabs it cost about 100 Worker requests an hour per open tab
+// (measured 14 Dec 2026); now at most about 30 an hour, and none hidden.
+const PERIODIC_REFRESH_MS = 300_000
 
 /**
  * Keeps the canvas live: when a new paint lands on the viewed chain,
@@ -54,6 +58,7 @@ export function useLivePaintedRefresh() {
   // tile) so it stays cheap.
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return
       const inFlight =
         queryClient.isFetching({ queryKey: ['painted-regions'] }) +
         queryClient.isFetching({ queryKey: ['tile-pixels'] })
