@@ -23,6 +23,7 @@ Env:
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,6 +65,11 @@ def _resolve_ids(repo: str, category: str, token: str) -> tuple[str, str]:
     raise RuntimeError(f"discussion category {category!r} not found in {repo} (have: {have})")
 
 
+# What a URL may contain as it is. Backticks, spaces, line breaks and
+# non-ASCII are not among them.
+LINK_SAFE = ":/?#[]@!$&'()*+,;=%~"
+
+
 def _render(user: str, p: dict) -> tuple[str, str]:
     title = f"🎨 {p['chain']}: {p['w']}×{p['h']} ({p['pixels']:,}px) at ({p['x']},{p['y']})"
     base = (os.environ.get("TAGWALL_BASE_URL") or "https://tagwall.io").rstrip("/")
@@ -79,7 +85,9 @@ def _render(user: str, p: dict) -> tuple[str, str]:
     if link:
         # Painter-supplied URL. Shown verbatim (no auto-link markdown) since
         # it's arbitrary content in the operator's private alert feed.
-        lines.append(f"- link: `{link}`")
+        # A backtick would end the code formatting and let the rest of the
+        # link act as markdown, so anything but plain characters is encoded.
+        lines.append(f"- link: `{urllib.parse.quote(link, safe=LINK_SAFE)}`")
     lines.append(f"- [view pixel]({p['pixelUrl']}) · [tx]({p['txUrl']})")
     return title, "\n".join(lines) + "\n"
 

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { getBalance, getBytecode, readContract } from '@wagmi/core'
+import { getBalance, getBytecode, readContract } from 'wagmi/actions'
 import type { Address } from 'viem'
 
 import { config } from '../wagmi'

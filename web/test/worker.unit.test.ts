@@ -1,7 +1,11 @@
+import { DatabaseSync } from 'node:sqlite'
+
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
+import { parseSiweMessage } from 'viem/siwe'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // @ts-expect-error plain JS, no types
-import worker from '../worker/index.js'
+import worker, { DraftRoom } from '../worker/index.js'
 
 /**
  * The Worker against a made-up chain. Covers the December 2026 audit: colours
@@ -187,5 +191,120 @@ describe('security headers', () => {
     const html = await res.text()
     expect(html).toContain(`<style nonce="${nonce}">`)
     expect(csp).toContain("frame-ancestors 'none'")
+  })
+})
+
+/** As much of the D1 interface as the Worker uses, over an in-memory SQLite. */
+function d1() {
+  const db = new DatabaseSync(':memory:')
+  const statement = (sql: string, args: (string | number)[] = []) => {
+    const run = () => ({ results: db.prepare(sql).all(...args) as Record<string, unknown>[] })
+    return {
+      bind: (...a: (string | number)[]) => statement(sql, a),
+      run: async () => run(),
+      all: async () => run(),
+      first: async (column?: string) => {
+        const row = run().results[0] ?? null
+        return column ? (row?.[column] ?? null) : row
+      },
+    }
+  }
+  return {
+    prepare: (sql: string) => statement(sql),
+    batch: (all: { run: () => Promise<unknown> }[]) => Promise.all(all.map((x) => x.run())),
+    exec: (sql: string) => db.prepare(sql).all() as Record<string, unknown>[],
+  }
+}
+// One database for the file: the Worker creates each table once per isolate.
+const db = d1()
+
+describe('/api/click', () => {
+  const REAL = 'https://plstart.me'
+  const link = '0x' + pad(32) + pad(REAL.length) + Buffer.from(REAL).toString('hex').padEnd(64, '0')
+  const click = (chain: string, url: string): Promise<Response> =>
+    worker.fetch(new Request('https://tagwall.io/api/click', { method: 'POST', body: JSON.stringify({ chain, url }) }), { ...env, CLICKS: db }, ctx)
+
+  it('counts links the canvas has registered and stores no others', async () => {
+    kv.set('snapshot:369', JSON.stringify({ regions: [{ linkId: 0 }, { linkId: 4 }] }))
+    answers.eth_call = link
+    for (const [chain, url] of [['369', 'https://made.up/1'], ['369', REAL], ['369', REAL], ['369', 'https://made.up/2'], ['solana', REAL], ['constructor', REAL]]) {
+      expect((await click(chain, url)).status).toBe(204)
+    }
+    expect(db.exec('SELECT chain, url, n FROM clicks')).toEqual([{ chain: '369', url: REAL, n: 2 }])
+    // The link was read from the chain once, whatever was asked afterwards.
+    expect(sent.filter((b) => b.includes('eth_call'))).toHaveLength(1)
+  })
+})
+
+describe('operator sign-in', () => {
+  const operator = privateKeyToAccount(generatePrivateKey())
+  const stranger = privateKeyToAccount(generatePrivateKey())
+  const opsEnv = { ...env, CLICKS: db, OPS_TOKEN: 'script-token', OPS_ADDRESSES: operator.address, ASSETS: { fetch: async () => new Response('the app') } }
+  const call = (path: string, init?: RequestInit, host = 'tagwall.io'): Promise<Response> =>
+    worker.fetch(new Request(`https://${host}${path}`, init), opsEnv, ctx)
+  const ask = async (address: string) => (await (await call(`/api/ops/nonce?address=${address}&chain=369`)).json()).message as string
+  const login = (message: string, signature: string, host?: string) =>
+    call('/api/ops/login', { method: 'POST', body: JSON.stringify({ message, signature }) }, host)
+
+  it('hands out a standard message, and a session for signing it', async () => {
+    const message = await ask(operator.address.toLowerCase())
+    expect(parseSiweMessage(message)).toMatchObject({
+      domain: 'tagwall.io', address: operator.address, uri: 'https://tagwall.io/ops', version: '1', chainId: 369,
+      nonce: expect.stringMatching(/^[a-z0-9]{66}$/), issuedAt: expect.any(Date), expirationTime: expect.any(Date),
+    })
+    const res = await login(message, await operator.signMessage({ message }))
+    expect(res.status).toBe(204)
+    const cookie = res.headers.get('set-cookie')!.split(';')[0]
+    expect(await (await call('/ops', { headers: { cookie } })).text()).toBe('the app')
+    // Dropping the key ends the session.
+    db.exec('DELETE FROM ops_keys')
+    expect((await call('/ops', { headers: { cookie } })).status).toBe(401)
+  })
+  it('refuses a stranger, an altered message, another host and an old one', async () => {
+    const theirs = await ask(stranger.address)
+    expect((await login(theirs, await stranger.signMessage({ message: theirs }))).status).toBe(403)
+    const message = await ask(operator.address)
+    expect((await login(message, await stranger.signMessage({ message }))).status).toBe(401)
+    const altered = message.replace('Chain ID: 369', 'Chain ID: 1')
+    expect((await login(altered, await operator.signMessage({ message: altered }))).status).toBe(401)
+    const signature = await operator.signMessage({ message })
+    expect((await login(message, signature, 'evil.example')).status).toBe(401)
+    vi.useFakeTimers({ now: Date.now() + 301_000 })
+    expect((await login(message, signature)).status).toBe(401)
+    vi.useRealTimers()
+  })
+  it("doesn't accept a session signed with the script token", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 1000
+    const { createHmac } = await import('node:crypto')
+    const addr = operator.address.toLowerCase()
+    const mac = createHmac('sha256', 'script-token').update(`session|${addr}|${exp}`).digest('hex')
+    expect((await call('/ops', { headers: { cookie: `tw_ops=${addr}.${exp}.${mac}` } })).status).toBe(401)
+  })
+})
+
+describe('shared drawing limits', () => {
+  const room = () => Object.assign(Object.create(DraftRoom.prototype), { room: {}, buckets: new Map(), msgsByIp: new Map(), ipDay: 0 })
+  const from = (ip: string) => ({ deserializeAttachment: () => ({ ip }) })
+  beforeEach(() => void vi.useFakeTimers({ now: 1_800_000_000_000 }))
+  afterEach(() => void vi.useRealTimers())
+
+  it("doesn't count refused messages toward the room's day", () => {
+    const r = room()
+    let ok = 0
+    for (let i = 0; i < 10_000; i++) if (r.allow(from('a'), 'me')) ok++
+    expect([ok, r.room.msgs]).toEqual([30, 30])
+  })
+  it('leaves part of the day for others when one address uses all it can', () => {
+    const r = room()
+    const send = (ip: string, n: number) => {
+      let ok = 0
+      for (let i = 0; i < n; i++) {
+        vi.advanceTimersByTime(200)
+        if (r.allow(from(ip), ip)) ok++
+      }
+      return ok
+    }
+    expect(send('a', 5000)).toBe(3000)
+    expect(send('b', 5000)).toBe(1000)
   })
 })

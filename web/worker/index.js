@@ -17,7 +17,7 @@
  */
 
 import { DurableObject } from 'cloudflare:workers'
-import { recoverMessageAddress } from 'viem'
+import { getAddress, recoverMessageAddress } from 'viem'
 
 const CORS_HEADERS = { 'access-control-allow-origin': '*' }
 const DAY = 86400
@@ -1410,9 +1410,10 @@ function base64FromUint32(colors) {
  * public; the read endpoint wants an operator session or the OPS_TOKEN
  * Worker secret, and answers 503 until OPS_TOKEN is set.
  *
- * Nothing checks that a URL is really painted on that chain, so anyone who
- * scripts the POST can inflate a count. Fine for an internal signal of which
- * tags get clicked; not something to quote as an audited number.
+ * Only links registered on that chain's canvas are counted (see
+ * isCanvasLink). Anyone who scripts the POST can still inflate a real link's
+ * count. Fine for an internal signal of which tags get clicked; not something
+ * to quote as an audited number.
  *
  * Mirror operators: the CLICKS binding points at a D1 database in the
  * tagwall.io account. Create your own with `wrangler d1 create <name>` and
@@ -1420,8 +1421,6 @@ function base64FromUint32(colors) {
  * a 204 and nothing is counted.
  * ------------------------------------------------------------------ */
 
-/** Chains a click can be attributed to: the EVM canvases plus Solana. */
-const CLICK_CHAINS = new Set([...Object.keys(CANVAS_BY_CHAIN), '943', 'solana'])
 /** Same cap the contract puts on a link. */
 const MAX_CLICK_URL = 256
 
@@ -1430,8 +1429,8 @@ const NO_STORE = { 'cache-control': 'no-store' }
 let clicksSchemaReady = false
 async function ensureClicksSchema(db) {
   if (clicksSchemaReady) return
-  await db
-    .prepare(
+  await db.batch([
+    db.prepare(
       `CREATE TABLE IF NOT EXISTS clicks (
          day TEXT NOT NULL,
          chain TEXT NOT NULL,
@@ -1439,9 +1438,60 @@ async function ensureClicksSchema(db) {
          n INTEGER NOT NULL DEFAULT 0,
          PRIMARY KEY (day, chain, url)
        )`,
-    )
-    .run()
+    ),
+    // The canvas's own link registry, copied as it's needed. A registered link
+    // never changes, so a row here never goes stale.
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS canvas_links (
+         chain TEXT NOT NULL,
+         id INTEGER NOT NULL,
+         url TEXT NOT NULL,
+         PRIMARY KEY (chain, id)
+       )`,
+    ),
+    db.prepare('CREATE INDEX IF NOT EXISTS canvas_links_url ON canvas_links (chain, url)'),
+  ])
   clicksSchemaReady = true
+}
+
+/** links(uint256) on the canvas: the URL behind a link id, or null. */
+async function readCanvasLink(chain, id) {
+  const data = '0x881d8a40' + id.toString(16).padStart(64, '0')
+  const call = { jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: CANVAS_BY_CHAIN[chain].address, data }, 'latest'] }
+  const res = await poolFetch(RPC_POOL[chain], JSON.stringify(call), { timeoutMs: 5_000 })
+  const hex = res ? (await res.json().catch(() => null))?.result : null
+  if (typeof hex !== 'string' || hex.length < 2 + 128) return null
+  const length = parseInt(hex.slice(2 + 64, 2 + 128), 16)
+  if (!(length > 0 && length <= MAX_CLICK_URL) || hex.length < 2 + 128 + length * 2) return null
+  return new TextDecoder().decode(hexToBytes(hex.slice(2 + 128, 2 + 128 + length * 2)))
+}
+
+/** Link ids looked up on chain in one go, at most. */
+const LINK_READS = 10
+
+/**
+ * Whether `url` is registered on this chain's canvas. Answered from D1; a url
+ * that isn't there is compared with the link ids in the snapshot, and only
+ * ids never seen before are read from the chain. So made-up links cost a few
+ * reads and never store anything.
+ */
+async function isCanvasLink(env, chain, url) {
+  const known = () => env.CLICKS.prepare('SELECT 1 AS ok FROM canvas_links WHERE chain = ?1 AND url = ?2').bind(chain, url).first()
+  if (await known()) return true
+  const snapshot = safeParse((await env.SNAPSHOTS?.get(`snapshot:${chain}`)) ?? '')
+  const ids = new Set((snapshot?.regions ?? []).map((r) => r.linkId).filter((id) => id > 0))
+  if (!ids.size) return false
+  const stored = await env.CLICKS.prepare('SELECT id FROM canvas_links WHERE chain = ?1').bind(chain).all()
+  for (const row of stored.results) ids.delete(row.id)
+  const found = await Promise.all([...ids].slice(0, LINK_READS).map(async (id) => [id, await readCanvasLink(chain, id)]))
+  const rows = found.filter(([, link]) => link)
+  if (!rows.length) return false
+  await env.CLICKS.batch(
+    rows.map(([id, link]) =>
+      env.CLICKS.prepare('INSERT OR IGNORE INTO canvas_links (chain, id, url) VALUES (?1, ?2, ?3)').bind(chain, id, link),
+    ),
+  )
+  return rows.some(([, link]) => link === url)
 }
 
 async function handleClick(request, env) {
@@ -1450,12 +1500,12 @@ async function handleClick(request, env) {
   // malformed or uncountable click isn't worth telling the browser about.
   const done = new Response(null, { status: 204, headers: NO_STORE })
   if (!env.CLICKS) return done
-  const text = await request.text()
-  if (text.length > 1024) return done
+  const text = await readCapped(request, 1024)
+  if (text === null) return done
   const body = safeParse(text)
   const chain = typeof body?.chain === 'string' ? body.chain : ''
   const link = typeof body?.url === 'string' ? body.url : ''
-  if (!CLICK_CHAINS.has(chain) || !link || link.length > MAX_CLICK_URL) return done
+  if (!Object.hasOwn(CANVAS_BY_CHAIN, chain) || !link || link.length > MAX_CLICK_URL) return done
   try {
     if (new URL(link).protocol !== 'https:') return done
   } catch {
@@ -1464,6 +1514,7 @@ async function handleClick(request, env) {
   const day = new Date().toISOString().slice(0, 10)
   try {
     await ensureClicksSchema(env.CLICKS)
+    if (!(await isCanvasLink(env, chain, link))) return done
     await env.CLICKS
       .prepare(
         `INSERT INTO clicks (day, chain, url, n) VALUES (?1, ?2, ?3, 1)
@@ -1827,6 +1878,8 @@ const ROOM_MAX_PEOPLE = 20
 /** Messages a room takes in a day, over everyone in it; past this it's
  *  read-only until 00:00 UTC. */
 const ROOM_MSGS_PER_DAY = 4_000
+/** Of those, the most one address can use. */
+const ROOM_MSGS_PER_IP_DAY = 3_000
 /** Per person: a bucket of this many messages, refilled at RATE a second. */
 const ROOM_MSG_BURST = 30
 const ROOM_MSG_RATE = 8
@@ -1916,6 +1969,8 @@ export class DraftRoom extends DurableObject {
     /** When this room last granted pauses, per address. Memory only, so
      *  addresses are never stored; the room-wide count is room.locks. */
     this.locksByIp = new Map()
+    this.msgsByIp = new Map()
+    this.ipDay = 0
     ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get('room')
       if (saved?.blocked) this.blocked = true
@@ -2037,7 +2092,6 @@ export class DraftRoom extends DurableObject {
       room.day = day
       room.msgs = 0
     }
-    if (++room.msgs > ROOM_MSGS_PER_DAY) return false
     const now = Date.now()
     const b = this.buckets.get(me) ?? { tokens: ROOM_MSG_BURST, at: now }
     b.tokens = Math.min(ROOM_MSG_BURST, b.tokens + ((now - b.at) / 1000) * ROOM_MSG_RATE)
@@ -2046,6 +2100,20 @@ export class DraftRoom extends DurableObject {
     this.buckets.set(me, b)
     if (b.tokens < 1) return false
     b.tokens -= 1
+    // Only a message that gets through counts toward the day, and one address
+    // can't use up everybody's share of it.
+    if (room.msgs >= ROOM_MSGS_PER_DAY) return false
+    if (this.ipDay !== day) {
+      this.ipDay = day
+      this.msgsByIp.clear()
+    }
+    const ip = ws.deserializeAttachment()?.ip
+    if (ip) {
+      const used = this.msgsByIp.get(ip) ?? 0
+      if (used >= ROOM_MSGS_PER_IP_DAY) return false
+      this.msgsByIp.set(ip, used + 1)
+    }
+    room.msgs++
     return true
   }
 
@@ -2220,17 +2288,22 @@ export class DraftRoom extends DurableObject {
  * wallet, sign a one-off text message (no transaction, nothing on-chain),
  * and if the signer is on the allowlist the Worker sets the cookie.
  *
- *   GET  /api/ops/nonce    -> { message }   message to sign, valid 5 minutes
+ *   GET  /api/ops/nonce?address=&chain=
+ *                          -> { message }   message to sign, valid 5 minutes
  *   POST /api/ops/login    { message, signature } -> 204 + Set-Cookie
  *   POST /api/ops/logout   -> 204, clears the cookie
  *
- * Stateless: the nonce and the session are both HMAC'd with OPS_TOKEN, so
- * nothing is stored. The allowlist is the OPS_ADDRESSES Worker secret
- * (comma-separated addresses), deliberately not in this file: the repo is
- * public and the list shouldn't be.
+ * The nonce and the session are both HMAC'd with a key of their own (see
+ * opsSessionKey), so neither has to be stored. Removing an address from
+ * OPS_ADDRESSES ends its sessions; deleting the key ends all of them.
+ *
+ * The allowlist is the OPS_ADDRESSES Worker secret (comma-separated
+ * addresses), deliberately not in this file: the repo is public and the list
+ * shouldn't be.
  *
  * Mirror operators: set OPS_TOKEN and OPS_ADDRESSES with `wrangler secret
- * put`, or leave them unset and /ops answers 503.
+ * put` and keep the CLICKS database binding, or leave them unset and /ops
+ * answers 503.
  * ------------------------------------------------------------------ */
 
 const OPS_COOKIE = 'tw_ops'
@@ -2264,6 +2337,34 @@ function readCookie(request, name) {
   return null
 }
 
+/**
+ * The key that signs operator sessions, made at random on first use and kept
+ * in D1. Separate from OPS_TOKEN, which scripts send around as a bearer: a
+ * leaked token can't be turned into a session. Delete the row to end every
+ * session at once. Read per request, not remembered, so that works straight
+ * away.
+ */
+let opsKeysReady = false
+async function opsSessionKey(env) {
+  const db = env.CLICKS
+  if (!db) return null
+  if (!opsKeysReady) {
+    await db.prepare('CREATE TABLE IF NOT EXISTS ops_keys (name TEXT PRIMARY KEY, value TEXT NOT NULL)').run()
+    opsKeysReady = true
+  }
+  const read = () => db.prepare("SELECT value FROM ops_keys WHERE name = 'session'").first('value')
+  const existing = await read()
+  if (existing) return existing
+  await db
+    .prepare("INSERT OR IGNORE INTO ops_keys (name, value) VALUES ('session', ?1)")
+    .bind(randomHex(32))
+    .run()
+  return read()
+}
+
+const randomHex = (bytes) =>
+  [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, '0')).join('')
+
 /** The signed-in operator address, or null. Re-checks the allowlist, so
  *  removing an address from OPS_ADDRESSES ends its sessions at once. */
 async function opsSessionAddress(request, env) {
@@ -2272,20 +2373,56 @@ async function opsSessionAddress(request, env) {
   if (!raw) return null
   const [addr, exp, mac] = raw.split('.')
   if (!addr || !exp || !mac || Number(exp) < Date.now() / 1000) return null
-  if (!sameToken(mac, await hmacHex(env.OPS_TOKEN, `session|${addr}|${exp}`))) return null
+  const key = await opsSessionKey(env)
+  if (!key || !sameToken(mac, await hmacHex(key, `session|${addr}|${exp}`))) return null
   return opsAllowlist(env).has(addr) ? addr : null
 }
 
-function opsMessage(host, nonce, issued) {
-  return `${host} operator sign-in\n\nSigning this proves you hold an operator wallet. It costs nothing and sends no transaction.\n\nNonce: ${nonce}\nIssued: ${issued}`
+/**
+ * The standard sign-in message (EIP-4361), which wallets recognise: they show
+ * it as a sign-in and warn if the domain isn't the page's own.
+ */
+function opsMessage(url, address, chainId, nonce, expires) {
+  const iso = (seconds) => new Date(seconds * 1000).toISOString()
+  return [
+    `${url.host} wants you to sign in with your Ethereum account:`,
+    address,
+    '',
+    'Operator sign-in. It costs nothing and sends no transaction.',
+    '',
+    `URI: ${url.origin}/ops`,
+    'Version: 1',
+    `Chain ID: ${chainId}`,
+    `Nonce: ${nonce}`,
+    `Issued At: ${iso(expires - OPS_NONCE_SECONDS)}`,
+    `Expiration Time: ${iso(expires)}`,
+  ].join('\n')
 }
 
+/** Letters and digits only, as the standard asks: expiry, random part, MAC. */
+async function opsNonce(key, url, address, chainId, expires, random) {
+  const mac = (await hmacHex(key, `nonce|${url.host}|${address}|${chainId}|${expires}|${random}`)).slice(0, 32)
+  return `${expires}${random}${mac}`
+}
+
+/** GET /api/ops/nonce?address=0x...&chain=<id>: the message to sign. */
 async function handleOpsNonce(url, env) {
   if (!env.OPS_TOKEN) return opsJson({ error: 'operator sign-in is not configured' }, 503)
-  const exp = Math.floor(Date.now() / 1000) + OPS_NONCE_SECONDS
-  const rand = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('')
-  const mac = (await hmacHex(env.OPS_TOKEN, `nonce|${url.host}|${exp}|${rand}`)).slice(0, 32)
-  return opsJson({ message: opsMessage(url.host, `${exp}.${rand}.${mac}`, new Date().toISOString()) })
+  const chainId = Number(url.searchParams.get('chain'))
+  let address
+  try {
+    address = getAddress(url.searchParams.get('address') ?? '')
+  } catch {
+    return opsJson({ error: 'bad address' }, 400)
+  }
+  if (!Number.isSafeInteger(chainId) || chainId < 1) return opsJson({ error: 'bad chain' }, 400)
+  // Any address gets a message. Refusing here would tell a stranger which
+  // wallets are the operator's; that answer takes a signature.
+  const key = await opsSessionKey(env)
+  if (!key) return opsJson({ error: 'operator sign-in is not configured' }, 503)
+  const expires = Math.floor(Date.now() / 1000) + OPS_NONCE_SECONDS
+  const nonce = await opsNonce(key, url, address, chainId, expires, randomHex(12))
+  return opsJson({ message: opsMessage(url, address, chainId, nonce, expires) })
 }
 
 async function handleOpsLogin(request, url, env) {
@@ -2293,16 +2430,23 @@ async function handleOpsLogin(request, url, env) {
   if (!env.OPS_TOKEN || opsAllowlist(env).size === 0) {
     return opsJson({ error: 'operator sign-in is not configured' }, 503)
   }
-  const body = safeParse(await request.text())
+  const body = safeParse((await readCapped(request, 8192)) ?? '')
   const message = typeof body?.message === 'string' ? body.message : ''
   const signature = typeof body?.signature === 'string' ? body.signature : ''
-  if (!message.startsWith(`${url.host} operator sign-in\n`) || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+  const address = message.split('\n')[1] ?? ''
+  const chainId = message.match(/\nChain ID: (\d{1,15})\n/)?.[1]
+  const nonce = message.match(/\nNonce: (\d{10})([0-9a-f]{24})[0-9a-f]{32}\n/)
+  if (!chainId || !nonce || !/^0x[0-9a-fA-F]{40}$/.test(address) || !/^0x[0-9a-fA-F]+$/.test(signature)) {
     return opsJson({ error: 'bad request' }, 400)
   }
-  const m = message.match(/\nNonce: (\d+)\.([0-9a-f]{24})\.([0-9a-f]{32})\n/)
-  if (!m || Number(m[1]) < Date.now() / 1000) return opsJson({ error: 'sign-in expired, try again' }, 401)
-  const mac = (await hmacHex(env.OPS_TOKEN, `nonce|${url.host}|${m[1]}|${m[2]}`)).slice(0, 32)
-  if (!sameToken(m[3], mac)) return opsJson({ error: 'bad nonce' }, 401)
+  const expires = Number(nonce[1])
+  if (expires < Date.now() / 1000) return opsJson({ error: 'sign-in expired, try again' }, 401)
+  const key = await opsSessionKey(env)
+  if (!key) return opsJson({ error: 'operator sign-in is not configured' }, 503)
+  // Rebuilt from its parts and compared whole, so nothing in it can differ
+  // from what this Worker handed out.
+  const issued = opsMessage(url, address, chainId, await opsNonce(key, url, address, chainId, expires, nonce[2]), expires)
+  if (!sameToken(message, issued)) return opsJson({ error: 'bad message' }, 401)
 
   let addr
   try {
@@ -2310,10 +2454,11 @@ async function handleOpsLogin(request, url, env) {
   } catch {
     return opsJson({ error: 'bad signature' }, 401)
   }
+  if (addr !== address.toLowerCase()) return opsJson({ error: 'bad signature' }, 401)
   if (!opsAllowlist(env).has(addr)) return opsJson({ error: 'this wallet is not an operator wallet' }, 403)
 
   const exp = Math.floor(Date.now() / 1000) + OPS_SESSION_SECONDS
-  const session = `${addr}.${exp}.${await hmacHex(env.OPS_TOKEN, `session|${addr}|${exp}`)}`
+  const session = `${addr}.${exp}.${await hmacHex(key, `session|${addr}|${exp}`)}`
   return new Response(null, {
     status: 204,
     headers: {
@@ -2390,7 +2535,10 @@ btn.onclick = async () => {
   btn.disabled = true
   try {
     const [account] = await eth.request({ method: 'eth_requestAccounts' })
-    const { message } = await (await fetch('/api/ops/nonce', { cache: 'no-store' })).json()
+    const chain = parseInt(await eth.request({ method: 'eth_chainId' }), 16)
+    const ask = await fetch('/api/ops/nonce?address=' + account + '&chain=' + chain, { cache: 'no-store' })
+    const { message, error } = await ask.json()
+    if (!message) { btn.disabled = false; return say(error || 'Sign-in failed (' + ask.status + ').') }
     say('Check your wallet to sign.')
     const hex = '0x' + Array.from(new TextEncoder().encode(message), (b) => b.toString(16).padStart(2, '0')).join('')
     const signature = await eth.request({ method: 'personal_sign', params: [hex, account] })
