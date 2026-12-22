@@ -1,11 +1,11 @@
 /**
  * Recognise App Store / Google Play links so the leaderboard + ticker can
- * show "Ching Ching for iOS" instead of the bare "apps.apple.com" host.
+ * show "Example App for iOS" instead of the bare "apps.apple.com" host.
  *
  * iOS names: the short share link (apps.apple.com/app/id123) carries no
  * name, only an id, so the readable name is fetched from Apple's iTunes
  * Lookup API (see useAppStoreName — JSONP, since that API has no CORS
- * header). The long link (…/app/ching-ching/id123) already has the name in
+ * header). The long link (…/app/example-app/id123) already has the name in
  * its slug, so it resolves with zero network.
  *
  * Android names: Google Play has no first-party CORS/JSONP lookup, so we
@@ -45,13 +45,13 @@ export function parseStoreLink(rawUrl: string): StoreLink | null {
 
 const PLATFORM_LABEL: Record<StorePlatform, string> = { ios: 'iOS', android: 'Android' }
 
-/** "Ching Ching for iOS". */
+/** "Example App for iOS". */
 export function storeLabelWithName(platform: StorePlatform, name: string): string {
   return `${name} for ${PLATFORM_LABEL[platform]}`
 }
 
-/** Turn a slug or package tail into a display name. "ching-ching" ->
- *  "Ching Ching"; "com.foo.chingChing" -> "Ching Ching". Best effort. */
+/** Turn a slug or package tail into a display name. "example-app" ->
+ *  "Example App"; "com.foo.exampleApp" -> "Example App". Best effort. */
 function humanize(s: string): string {
   const tail = s.includes('.') ? (s.split('.').pop() ?? s) : s
   return tail

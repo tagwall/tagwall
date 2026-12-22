@@ -112,8 +112,14 @@ export const DIRECT_RPCS: Record<number, readonly string[]> = {
   //
   // publicnode removed 2026-09-26: from a browser it hung for the full 30s
   // timeout on every call before 48.club answered in ~200ms, so the BSC wall
-  // took ~38s to appear. One direct endpoint plus the Worker proxy.
-  56: ['https://rpc-bsc.48.club'],
+  // took ~38s to appear.
+  //
+  // Re-probed 2026-12-23, all 52 free endpoints on Chainlist: 48.club now
+  // serves logs for the last 250 blocks only (still fast for everything else).
+  // blockmachine serves the last 10,000 at 5,000 blocks a query. nodeflare has
+  // the full history but allows 17 such queries a day without a key, and
+  // fastnode, in the Worker's pool, sends no CORS headers.
+  56: ['https://rpc-bsc.blockmachine.io', 'https://rpc-bsc.48.club'],
   // HyperEVM (999). The one chain with a healthy free landscape. All five
   // serve getLogs at the 1000-block chunk the chain's RPCs cap at.
   999: [

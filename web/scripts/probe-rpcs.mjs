@@ -50,6 +50,7 @@ const CHAINS = {
     'https://rpc.baseazul.dev',
   ]},
   bsc: { id: 56, address: V1, deployBlock: 100071283, chunk: 5000, urls: [
+    'https://rpc-bsc.blockmachine.io',
     'https://rpc-bsc.48.club',
   ]},
   hyperevm: { id: 999, address: V1_1, deployBlock: 36585579, chunk: 1000, urls: [

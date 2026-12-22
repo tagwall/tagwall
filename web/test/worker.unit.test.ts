@@ -67,6 +67,7 @@ beforeEach(() => {
   vi.stubGlobal('fetch', async (url: string, init: { body: string }) => {
     sent.push(init.body)
     const { method } = JSON.parse(init.body) as Rpc
+    if (method === 'eth_blockNumber' && answers.bscHead && /bsc/.test(url)) return Response.json({ jsonrpc: '2.0', id: 1, result: answers.bscHead })
     const onlyPulse = method === 'eth_getLogs' && !/pulse|liberty/.test(url)
     return Response.json({ jsonrpc: '2.0', id: 1, result: onlyPulse ? [] : (answers[method] ?? null) })
   })
@@ -170,6 +171,26 @@ describe('snapshot upkeep', () => {
     const scan = sent.map((b) => JSON.parse(b) as Rpc).find((b) => b.method === 'eth_getLogs')!.params[0] as { fromBlock: string; toBlock: string }
     expect([Number(scan.fromBlock), Number(scan.toBlock)]).toEqual([HEAD - 3001 - 512, HEAD - 6])
     expect(pulse()).toMatchObject({ complete: true, snapshotBlock: HEAD - 6 })
+  })
+  it("resumes near the head on BSC once the gap is older than its servers' logs, if nobody painted", async () => {
+    // Past BSC's deploy block, and later than the Worker's memo of the head.
+    const H = 140_000_000
+    answers.bscHead = hex(H)
+    vi.useFakeTimers({ now: Date.now() + 60_000, toFake: ['Date'] })
+    const behind = { cursor: H - 11_000, snapshotBlock: H - 11_001, head: H - 11_000 }
+    const from = async (count: string) => {
+      sent.length = 0
+      start('56', behind)
+      answers.eth_call = count
+      vi.setSystemTime(Date.now() + 60_000)
+      await run()
+      return sent.map((b) => JSON.parse(b) as Rpc).filter((b) => b.method === 'eth_getLogs').map((b) => Number((b.params[0] as { fromBlock: string }).fromBlock))
+    }
+    expect(await from('0x0')).toContain(H - 130 - 4999)
+    expect(JSON.parse(kv.get('snapshot:56')!)).toMatchObject({ complete: true, snapshotBlock: H - 130 })
+    // Somebody did paint: walk the gap, don't jump over it.
+    expect(await from('0x1')).toContain(H - 11_001 - 512)
+    vi.useRealTimers()
   })
   it('keeps nearly empty stamps from filling the snapshot', async () => {
     const other = (i: number) => ({ x: 0, y: 0, w: 1, h: 1, pixelsPainted: 1, blockNumber: HEAD - 9000, blockTimestamp: 1, logIndex: i, txHash: '0x' + pad(i) })

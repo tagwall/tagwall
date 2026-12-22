@@ -4,7 +4,7 @@
  * Serves the static canvas app through the ASSETS binding (Workers Static
  * Assets), plus two small server-side endpoints:
  *   - /api/app-name   resolves App Store / Play names for the link labels
- *                     ("Ching Ching for iOS"), so the page needs no JSONP.
+ *                     ("Example App for iOS"), so the page needs no JSONP.
  *   - /api/tag-image  renders a painted tag (decoded from its paint tx
  *                     calldata) as an upscaled PNG, used to embed the image
  *                     in the paint-alert GitHub Discussions.
@@ -56,7 +56,11 @@ const RPC_POOL = {
   // publicnode dropped 2026-09-26: it timed out (25s) from a Worker and,
   // because poolFetch rotates its starting upstream, was first on every
   // other call.
-  '56': ['https://rpc-bsc.48.club'],
+  // Re-probed from a Worker 2026-12-23: 48.club serves only the last 250
+  // blocks of logs, less than one cron period. fastnode and blockmachine serve
+  // ones at 5,000 blocks a query, for about 9,000 blocks back, and say 429
+  // when asked a lot.
+  '56': ['https://public-bsc-mainnet.fastnode.io', 'https://rpc-bsc.blockmachine.io', 'https://rpc-bsc.48.club'],
   '999': [
     'https://rpc.hypurrscan.io',
     'https://hyperliquid.rpc.blxrbdn.com',
@@ -882,7 +886,7 @@ const PAINTED_TOPIC = '0x5d25316e707ac9e251fa4433187862ac94eb0cae501474a1473bee6
  *
  *  `chunk` is the widest `eth_getLogs` range the upstreams this Worker can
  *  actually reach will serve, which is not always what the frontend uses.
- *  BSC (48.club) caps at 5,000 and Base at 2,000; both were tightened in the
+ *  BSC caps at 5,000 and Base at 2,000; both were tightened in the
  *  frontend on 2026-09-11 but not here, so every backfill chunk on those two
  *  chains failed from then on. Base is 1,000 here because the only upstream a
  *  Worker can reach reliably (tenderly) caps there. Robinhood's frontend chunk
@@ -893,10 +897,11 @@ const PAINTED_TOPIC = '0x5d25316e707ac9e251fa4433187862ac94eb0cae501474a1473bee6
  *  a Worker on 2026-11-24.
  *
  *  `lag` is about a minute of the chain's blocks, which the scan leaves for
- *  the next pass (see advanceSnapshot). */
+ *  the next pass (see advanceSnapshot). `depth` is how many blocks back the
+ *  upstreams still have logs, where that isn't all of them. */
 const CANVAS_BY_CHAIN = {
   '1': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 25161961, chunk: 9500, lag: 5 },
-  '56': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 100071283, chunk: 5000, lag: 130 },
+  '56': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 100071283, chunk: 5000, lag: 130, depth: 8000 },
   '369': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 26606708, chunk: 9500, lag: 6 },
   '8453': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 46399049, chunk: 1000, lag: 30 },
   '999': { address: '0xbe682DB4c67F723Ad52a2f7Ba7Bc982C8BBDC5A4', deployBlock: 36585579, chunk: 1000, lag: 60 },
@@ -1199,10 +1204,10 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
   // not. If it equals the regions we already hold, nothing was painted in the
   // gap, so the scan can resume one chunk short of head. A mismatch means a
   // paint is in there somewhere and the gap is walked as before.
-  if (head - scannedTo > cfg.chunk * SCAN_CONCURRENCY) {
+  if (head - scannedTo > (cfg.depth ?? cfg.chunk * SCAN_CONCURRENCY)) {
     const count = await stampCount(cfg.address, upstreams)
     spent += 1
-    const resumeAt = tip - cfg.chunk
+    const resumeAt = tip - cfg.chunk + 1
     if (count !== null && count === regions.length && resumeAt > cursor) {
       cursor = resumeAt
       scannedTo = resumeAt - 1
