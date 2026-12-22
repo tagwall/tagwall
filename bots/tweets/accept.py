@@ -39,9 +39,11 @@ HOSTS = {
     "www.hyperscan.com",
     "robinhoodchain.blockscout.com",
 }
-# An address and its host. Without a host where the start isn't plain: a host may
-# hold odd characters (a quote, say) that a looser pattern takes for its end.
-ADDRESS = re.compile(r"https?:(?://([a-z0-9.-]+)(?=[/?#\s)]|$))?", re.I | re.A)
+# An address and its host. Without a host where what follows it isn't plain: a
+# quote can be part of a host, and "tagwall.io)@evil.com" is evil.com to a
+# browser. In running text a space or a closing bracket ends an address, too.
+ONE_ADDRESS = re.compile(r"https?:(?://([a-z0-9.-]+)(?=[/?#]|\Z))?", re.I | re.A)
+ADDRESS = re.compile(r"https?:(?://([a-z0-9.-]+)(?=[/?#\s]|\)(?:\s|\Z)|\Z))?", re.I | re.A)
 # The parts the site reads as lists. Another shape would break the page.
 LISTS = {"queue.json": ["entries"], "summary.json": ["chains", "founders"], "leaderboard.json": ["referrers"]}
 
@@ -54,7 +56,7 @@ def foreign_url(text):
     whole = re.sub(r"[\t\r\n]", "", text).lstrip(LEADING)
     if re.match(r"[/\\]{2}", whole):
         return whole
-    first = ADDRESS.match(whole)
+    first = ONE_ADDRESS.match(whole)
     for found in [first] * bool(first) + list(ADDRESS.finditer(re.sub(r"[\t\r]", "", text))):
         if not found[1] or found[1].lower() not in hosts:
             return found.string[found.start() :]

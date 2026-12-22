@@ -5,7 +5,9 @@
 export function webUrl(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   try {
-    const { protocol } = new URL(value)
+    const { protocol, username, password } = new URL(value)
+    // "https://tagwall.io@elsewhere.com" only looks like tagwall.io.
+    if (username || password) return undefined
     return protocol === 'https:' || protocol === 'http:' ? value : undefined
   } catch {
     return undefined
