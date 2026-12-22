@@ -283,28 +283,54 @@ describe('operator sign-in', () => {
 })
 
 describe('shared drawing limits', () => {
-  const room = () => Object.assign(Object.create(DraftRoom.prototype), { room: {}, buckets: new Map(), msgsByIp: new Map(), ipDay: 0 })
-  const from = (ip: string) => ({ deserializeAttachment: () => ({ ip }) })
+  /** A room over `store`. Building a second one is the room waking up. */
+  const wake = async (store: Map<string, unknown>) => {
+    let ready: Promise<unknown> | undefined
+    const storage = { get: async (k: string) => structuredClone(store.get(k)), put: async (k: string, v: unknown) => void store.set(k, structuredClone(v)) }
+    const r = new DraftRoom({ storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => (ready = f()) }, {})
+    await ready
+    return r
+  }
+  const newStore = () => new Map<string, unknown>([['room', { chain: '369', px: '', active: 0, day: 0, msgs: 0 }]])
+  const as = (who: string) => ({ deserializeAttachment: () => ({ who }) })
+  const send = (r: { allow: (ws: object, id: string) => boolean }, who: string, n: number) => {
+    let ok = 0
+    for (let i = 0; i < n; i++) {
+      vi.advanceTimersByTime(200)
+      if (r.allow(as(who), who)) ok++
+    }
+    return ok
+  }
   beforeEach(() => void vi.useFakeTimers({ now: 1_800_000_000_000 }))
   afterEach(() => void vi.useRealTimers())
 
-  it("doesn't count refused messages toward the room's day", () => {
-    const r = room()
+  it("doesn't count refused messages toward the room's day", async () => {
+    const r = await wake(newStore())
     let ok = 0
-    for (let i = 0; i < 10_000; i++) if (r.allow(from('a'), 'me')) ok++
+    for (let i = 0; i < 10_000; i++) if (r.allow(as('a'), 'me')) ok++
     expect([ok, r.room.msgs]).toEqual([30, 30])
   })
-  it('leaves part of the day for others when one address uses all it can', () => {
-    const r = room()
-    const send = (ip: string, n: number) => {
-      let ok = 0
-      for (let i = 0; i < n; i++) {
-        vi.advanceTimersByTime(200)
-        if (r.allow(from(ip), ip)) ok++
-      }
-      return ok
-    }
-    expect(send('a', 5000)).toBe(3000)
-    expect(send('b', 5000)).toBe(1000)
+  it('leaves part of the day for others, also after the room has slept', async () => {
+    const store = newStore()
+    const before = await wake(store)
+    expect(send(before, 'a', 2000)).toBe(2000)
+    await before.save()
+    const after = await wake(store)
+    expect(send(after, 'a', 5000)).toBe(1000)
+    expect(send(after, 'b', 5000)).toBe(1000)
+    vi.advanceTimersByTime(86_400_000)
+    expect(send(after, 'a', 10)).toBe(10)
+  })
+  it('keys an address the same way each time, without saving it', async () => {
+    const store = newStore()
+    const r = await wake(store)
+    const key = await r.addressKey('203.0.113.9')
+    const v6 = await r.addressKey('2001:db8:0:12::1')
+    expect(await r.addressKey('2001:0db8:0000:0012:ffff:1:2:3')).toBe(v6)
+    expect(await r.addressKey('2001:db8:0:13::1')).not.toBe(v6)
+    // Without a message or a save in between: the room may sleep right away.
+    expect(await (await wake(store)).addressKey('203.0.113.9')).toBe(key)
+    expect(JSON.stringify([...store])).not.toContain('203.0.113.9')
+    expect(await (await wake(newStore())).addressKey('203.0.113.9')).not.toBe(key)
   })
 })

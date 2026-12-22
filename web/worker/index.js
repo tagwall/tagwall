@@ -1956,26 +1956,53 @@ function boundsOfPixels(pixels) {
  * value of pixels this person's change was refused for), 'people', 'lock',
  * 'painted', 'busy' and 'gone'.
  */
+/** The part of an address one person holds: all of an IPv4 address, the first
+ *  half (/64) of an IPv6 one, since the rest is theirs to change at will. */
+function addressBlock(ip) {
+  if (!ip.includes(':')) return ip
+  const [head, tail] = ip.toLowerCase().split('::')
+  const groups = head ? head.split(':') : []
+  if (tail !== undefined) {
+    const end = tail ? tail.split(':') : []
+    while (groups.length + end.length < 8) groups.push('0')
+    groups.push(...end)
+  }
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':')
+}
+
 export class DraftRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
-    /** {chain, pixels: Map<index, colour>, active, day, msgs} or null. */
+    /** {chain, pixels: Map<index, colour>, active, day, msgs, salt, used} or
+     *  null. `used` is today's messages per address key (see addressKey),
+     *  saved so that it survives the room sleeping. */
     this.room = null
     this.blocked = false
     this.saveTimer = null
     /** Message allowance per connection, by connection id. */
     this.buckets = new Map()
     this.paintedAt = 0
-    /** When this room last granted pauses, per address. Memory only, so
-     *  addresses are never stored; the room-wide count is room.locks. */
+    /** When this room last granted pauses, per address key. Memory only; the
+     *  room-wide count is room.locks. */
     this.locksByIp = new Map()
-    this.msgsByIp = new Map()
-    this.ipDay = 0
     ctx.blockConcurrencyWhile(async () => {
       const saved = await ctx.storage.get('room')
       if (saved?.blocked) this.blocked = true
       else if (saved) this.room = { ...saved, pixels: unpackPixels(saved.px), px: undefined }
     })
+  }
+
+  /** Stands for a visitor's address in this room only: a keyed hash, so the
+   *  address itself is never saved with the drawing. */
+  async addressKey(ip) {
+    if (!ip) return ''
+    if (!this.room.salt) {
+      // Saved at once: a room that slept before its first message would
+      // otherwise give the same person a new key each time.
+      this.room.salt = randomHex(16)
+      await this.save()
+    }
+    return (await hmacHex(this.room.salt, addressBlock(ip))).slice(0, 16)
   }
 
   /** Who holds the drawing still, from the holder's own connection, so it
@@ -2063,6 +2090,9 @@ export class DraftRoom extends DurableObject {
     }
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       if (!this.room) return new Response('not found', { status: 404 })
+      const who = await this.addressKey(request.headers.get('cf-connecting-ip'))
+      // Wiped while the key was being worked out.
+      if (!this.room) return new Response('not found', { status: 404 })
       const pair = new WebSocketPair()
       const [client, server] = Object.values(pair)
       this.ctx.acceptWebSocket(server)
@@ -2072,7 +2102,7 @@ export class DraftRoom extends DurableObject {
         return new Response(null, { status: 101, webSocket: client })
       }
       const id = newRoomId()
-      server.serializeAttachment({ id, ip: request.headers.get('cf-connecting-ip') ?? '' })
+      server.serializeAttachment({ id, who })
       const p = []
       for (const [i, c] of this.room.pixels) p.push(i % WALL_W, Math.floor(i / WALL_W), c)
       server.send(
@@ -2091,6 +2121,7 @@ export class DraftRoom extends DurableObject {
     if (room.day !== day) {
       room.day = day
       room.msgs = 0
+      room.used = {}
     }
     const now = Date.now()
     const b = this.buckets.get(me) ?? { tokens: ROOM_MSG_BURST, at: now }
@@ -2103,15 +2134,12 @@ export class DraftRoom extends DurableObject {
     // Only a message that gets through counts toward the day, and one address
     // can't use up everybody's share of it.
     if (room.msgs >= ROOM_MSGS_PER_DAY) return false
-    if (this.ipDay !== day) {
-      this.ipDay = day
-      this.msgsByIp.clear()
-    }
-    const ip = ws.deserializeAttachment()?.ip
-    if (ip) {
-      const used = this.msgsByIp.get(ip) ?? 0
+    const who = ws.deserializeAttachment()?.who
+    if (who) {
+      room.used ??= {}
+      const used = room.used[who] ?? 0
       if (used >= ROOM_MSGS_PER_IP_DAY) return false
-      this.msgsByIp.set(ip, used + 1)
+      room.used[who] = used + 1
     }
     room.msgs++
     return true
@@ -2151,15 +2179,15 @@ export class DraftRoom extends DurableObject {
       const coolingDown = (att.lockUntil ?? 0) + ROOM_LOCK_COOLDOWN_MS > now
       const hourAgo = now - 3_600_000
       const roomLocks = (this.room.locks ?? []).filter((t) => t > hourAgo)
-      const ipLocks = (this.locksByIp.get(att.ip) ?? []).filter((t) => t > hourAgo)
-      const overCap = roomLocks.length >= ROOM_LOCKS_PER_HOUR || (att.ip && ipLocks.length >= ROOM_LOCKS_PER_IP_HOUR)
+      const ipLocks = (this.locksByIp.get(att.who) ?? []).filter((t) => t > hourAgo)
+      const overCap = roomLocks.length >= ROOM_LOCKS_PER_HOUR || (att.who && ipLocks.length >= ROOM_LOCKS_PER_IP_HOUR)
       if (!holder && !coolingDown && !overCap) {
         // Saved with the drawing, so the count survives the room sleeping.
         this.room.locks = [...roomLocks, now]
         this.scheduleSave()
-        if (att.ip) {
+        if (att.who) {
           if (this.locksByIp.size > 500) this.locksByIp.clear()
-          this.locksByIp.set(att.ip, [...ipLocks, now])
+          this.locksByIp.set(att.who, [...ipLocks, now])
         }
         ws.serializeAttachment({ ...att, lockUntil: now + ROOM_LOCK_MS })
         this.broadcast({ t: 'lock', by: me })
