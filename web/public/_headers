@@ -1,0 +1,5 @@
+# Response headers for the static files (Cloudflare Workers Static Assets).
+# Browsers that have been here once go straight to https for a year.
+# Mirror operators: drop this if your copy has to work over plain http.
+/*
+  Strict-Transport-Security: max-age=31536000

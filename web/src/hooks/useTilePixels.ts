@@ -3,6 +3,7 @@ import { useQueries } from '@tanstack/react-query'
 import { usePublicClient } from 'wagmi'
 
 import { canvasAddress, canvasAbi } from '../contracts/canvas'
+import { tileOwners } from '../lib/tileOwners'
 import { useViewerChainId } from '../lib/viewerChain'
 import type { PaintedRegion } from './usePaintedRegions'
 
@@ -34,10 +35,6 @@ export const TILE_SIZE = 128
  * than the snapshot, plus anything the snapshot could not serve.
  */
 const MULTICALL_BATCH_BYTES = 32_768
-
-/** Colour value meaning "submitted but skipped on-chain". Matches the
- *  contract's sentinel and the Worker's decodePaint. */
-const TRANSPARENT = 0xffffffff
 
 export interface PixelState {
   x: number
@@ -197,23 +194,7 @@ export function useTilePixels(
             return { x: x0, y: y0, w: tileW, h: tileH, colors }
           }
 
-          // Resolve which region owns each pixel of this tile. `regions` is in
-          // chain order, so a later paint overwrites an earlier one simply by
-          // being assigned second — the same rule the chain applies.
-          const owner = new Int32Array(tileW * tileH).fill(-1)
-          for (let ri = 0; ri < regions.length; ri++) {
-            const r = regions[ri]
-            const rx0 = Math.max(r.x, x0)
-            const ry0 = Math.max(r.y, y0)
-            const rx1 = Math.min(r.x + r.w, x1)
-            const ry1 = Math.min(r.y + r.h, y1)
-            if (rx0 >= rx1 || ry0 >= ry1) continue
-            for (let yi = ry0; yi < ry1; yi++) {
-              for (let xi = rx0; xi < rx1; xi++) {
-                owner[(yi - y0) * tileW + (xi - x0)] = ri
-              }
-            }
-          }
+          const owner = tileOwners(regions, x0, y0, tileW, tileH)
 
           // Regions carrying snapshot pixels are painted straight in. Only
           // pixels whose winning region has no snapshot colours (paints newer
@@ -230,11 +211,7 @@ export function useTilePixels(
               const gx = x0 + (local % tileW)
               const gy = y0 + ((local / tileW) | 0)
               const c = px[(gy - r.y) * r.w + (gx - r.x)]
-              // 0xffffffff is the transparent sentinel: the pixel was
-              // submitted but skipped on-chain, so it stays unpainted.
-              if (c !== undefined && c !== TRANSPARENT) {
-                colors[local] = (c & 0xffffff) | 0x01000000
-              }
+              colors[local] = (c & 0xffffff) | 0x01000000
               continue
             }
             coords.push({

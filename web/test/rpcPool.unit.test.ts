@@ -68,9 +68,16 @@ describe('DIRECT_RPCS', () => {
     // publicnode went archive-token-gated and merkle.io dropped getLogs
     // entirely (2026-08-01). Both answer other methods fine, so a partial
     // re-add would look healthy while leaving the canvas blank.
+    // Exception: publicnode's PulseChain endpoints. Mainnet serves full log
+    // history again (re-probed 19 Nov 2026), so it is back in that pool.
     const banned = ['publicnode.com', 'eth.merkle.io']
+    const allowed = [
+      'https://pulsechain-rpc.publicnode.com',
+      'https://pulsechain-testnet-rpc.publicnode.com',
+    ]
     for (const urls of Object.values(DIRECT_RPCS)) {
       for (const url of urls) {
+        if (allowed.includes(url)) continue
         for (const bad of banned) expect(url.includes(bad), `${url} is known-bad`).toBe(false)
       }
     }

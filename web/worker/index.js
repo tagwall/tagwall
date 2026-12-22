@@ -201,21 +201,20 @@ export default {
  *      in the same way a lone direct endpoint is.
  * ------------------------------------------------------------------ */
 async function handleRpc(request, chainId, ctx) {
-  const preflight = {
-    ...CORS_HEADERS,
-    'access-control-allow-methods': 'POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
-    'access-control-max-age': '86400',
-  }
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: preflight })
+  // Same-origin only: no CORS headers, and a JSON content type is required
+  // (another site can't send one without a preflight, which isn't answered),
+  // so other sites can't spend this Worker's daily requests from their pages.
   if (request.method !== 'POST') {
     return json({ error: 'POST only' }, 405)
+  }
+  if (!(request.headers.get('content-type') || '').startsWith('application/json')) {
+    return json({ error: 'expected json' }, 415)
   }
   const upstreams = RPC_POOL[chainId]
   if (!upstreams) return json({ error: `unsupported chain ${chainId}` }, 404)
 
-  const raw = await request.text()
-  if (raw.length > MAX_RPC_BODY) return json({ error: 'body too large' }, 413)
+  const raw = await readCapped(request, MAX_RPC_BODY)
+  if (raw === null) return json({ error: 'body too large' }, 413)
 
   let body
   try {
@@ -231,13 +230,20 @@ async function handleRpc(request, chainId, ctx) {
     return rpcError(body?.id ?? null, -32601, `Method not supported: ${method}`)
   }
 
-  const cacheKey = await immutableCacheKey(chainId, method, body.params, upstreams)
+  // Forward only what was checked, never the caller's own text. Some upstreams
+  // match JSON keys without regard to case, so a second "Method" or "Params"
+  // key in the raw body would replace the one checked here.
+  const id = typeof body.id === 'number' || (typeof body.id === 'string' && body.id.length <= 64) ? body.id : null
+  const params = Array.isArray(body.params) ? body.params : []
+  const clean = JSON.stringify({ jsonrpc: '2.0', id: id ?? 1, method, params })
+
+  const cacheKey = await immutableCacheKey(chainId, method, params, upstreams)
   if (cacheKey) {
     const hit = await caches.default.match(cacheKey)
-    if (hit) return withCors(hit, 'HIT')
+    if (hit) return withCacheStatus(hit, 'HIT')
   }
 
-  const upstreamResponse = await poolFetch(upstreams, raw)
+  const upstreamResponse = await poolFetch(upstreams, clean)
   if (!upstreamResponse) {
     return rpcError(body?.id ?? null, -32603, 'All upstream RPCs failed')
   }
@@ -247,7 +253,6 @@ async function handleRpc(request, chainId, ctx) {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': cacheKey ? `public, max-age=${DAY}, immutable` : 'no-store',
-      ...CORS_HEADERS,
     },
   })
   // Only cache successful, error-free payloads. A cached -32602 would pin an
@@ -255,12 +260,31 @@ async function handleRpc(request, chainId, ctx) {
   if (cacheKey && !text.includes('"error"')) {
     ctx.waitUntil(caches.default.put(cacheKey, response.clone()))
   }
-  return withCors(response, cacheKey ? 'MISS' : 'BYPASS')
+  return withCacheStatus(response, cacheKey ? 'MISS' : 'BYPASS')
 }
 
-function withCors(response, cacheStatus) {
+/** The body as text, or null once it passes `max` bytes, without reading on. */
+async function readCapped(request, max) {
+  if (Number(request.headers.get('content-length')) > max) return null
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return text + decoder.decode()
+    size += value.byteLength
+    if (size > max) {
+      await reader.cancel()
+      return null
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+}
+
+function withCacheStatus(response, cacheStatus) {
   const out = new Response(response.body, response)
-  out.headers.set('access-control-allow-origin', '*')
   out.headers.set('x-tagwall-cache', cacheStatus)
   return out
 }
@@ -268,21 +292,23 @@ function withCors(response, cacheStatus) {
 function rpcError(id, code, message) {
   return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }), {
     status: 200,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   })
 }
 
 /**
  * Cache key for a request whose answer can never change, or null if it can.
  *
- * Only `eth_getLogs` over a window that ends below the reorg horizon
- * qualifies. Everything else (`eth_call` at latest, head queries) is served
+ * Only `eth_getLogs` for this chain's own canvas, over a window that ends
+ * below the reorg horizon, qualifies. Everything else (`eth_call` at latest, head queries) is served
  * fresh. Determining the horizon costs one `eth_blockNumber`, which is itself
  * cheap and heavily deduplicated by the edge.
  */
 async function immutableCacheKey(chainId, method, params, upstreams) {
-  if (method !== 'eth_getLogs') return null
-  const filter = params?.[0]
+  if (method !== 'eth_getLogs' || params.length !== 1) return null
+  const filter = params[0]
+  const canvas = CANVAS_BY_CHAIN[chainId]?.address
+  if (!canvas || typeof filter?.address !== 'string' || filter.address.toLowerCase() !== canvas.toLowerCase()) return null
   const toBlock = filter?.toBlock
   if (typeof toBlock !== 'string' || !toBlock.startsWith('0x')) return null
   const head = await currentHead(chainId, upstreams)
@@ -356,12 +382,13 @@ async function poolFetch(upstreams, body, { timeoutMs = 25_000 } = {}) {
   return lastOk ? new Response(lastOk, { headers: { 'content-type': 'application/json' } }) : null
 }
 
-function json(body, status = 200) {
+/** JSON reply. Cached for `maxAge` seconds; errors are never cached. */
+function json(body, status = 200, maxAge = 0) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'cache-control': `public, max-age=${DAY}`,
+      'cache-control': status === 200 && maxAge > 0 ? `public, max-age=${maxAge}` : 'no-store',
       ...CORS_HEADERS,
     },
   })
@@ -373,25 +400,28 @@ function json(body, status = 200) {
  * -> { name: string | null }
  */
 async function handleAppName(url) {
+  // A found name keeps for a day. A miss may just be the store having a bad
+  // moment, so it's asked again after five minutes.
+  const appName = (name) => json({ name }, 200, name ? DAY : 300)
   const platform = url.searchParams.get('platform')
   const id = url.searchParams.get('id') || ''
 
   try {
     if (platform === 'ios') {
-      if (!/^\d+$/.test(id)) return json({ name: null })
+      if (!/^\d+$/.test(id)) return appName(null)
       const res = await fetch(
         `https://itunes.apple.com/lookup?id=${id}`,
         { cf: { cacheTtl: DAY, cacheEverything: true } },
       )
       const data = await res.json()
       const name = data?.results?.[0]?.trackName
-      return json({ name: typeof name === 'string' && name ? name : null })
+      return appName(typeof name === 'string' && name ? name : null)
     }
 
     if (platform === 'android') {
       // No first-party Play lookup API; parse the store page's og:title.
       // Best effort, package id is sanitised to the allowed charset.
-      if (!/^[A-Za-z0-9._]+$/.test(id)) return json({ name: null })
+      if (!/^[A-Za-z0-9._]+$/.test(id)) return appName(null)
       const res = await fetch(
         `https://play.google.com/store/apps/details?id=${encodeURIComponent(id)}&hl=en`,
         { cf: { cacheTtl: DAY, cacheEverything: true } },
@@ -402,12 +432,12 @@ async function handleAppName(url) {
         html.match(/<title>([^<]+)<\/title>/i)
       let name = m ? m[1].trim() : null
       if (name) name = name.replace(/\s*[-–]\s*Apps on Google Play\s*$/i, '').trim()
-      return json({ name: name || null })
+      return appName(name || null)
     }
   } catch {
     // fall through
   }
-  return json({ name: null })
+  return appName(null)
 }
 
 /* ------------------------------------------------------------------ *
@@ -423,18 +453,24 @@ const MAX_OUT = 480 // cap the longest upscaled side
 async function handleTagImage(url) {
   const chain = url.searchParams.get('chain') || ''
   const tx = (url.searchParams.get('tx') || '').toLowerCase()
-  const rpc = RPC_BY_CHAIN[chain]
-  if (!rpc || !/^0x[0-9a-f]{64}$/.test(tx)) {
+  if (!Object.hasOwn(CANVAS_BY_CHAIN, chain) || !/^0x[0-9a-f]{64}$/.test(tx)) {
     return new Response('bad request', { status: 400, headers: CORS_HEADERS })
   }
   try {
-    const res = await fetch(rpc, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getTransactionByHash', params: [tx] }),
-    })
-    const input = (await res.json())?.result?.input
-    const decoded = decodePaint(input)
+    // One upstream at a time: an upstream that has dropped old transactions
+    // answers null, which poolFetch rightly takes for a clean reply.
+    const ask = async (method) => {
+      for (const upstream of RPC_POOL[chain]) {
+        const res = await poolFetch([upstream], JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [tx] }), { timeoutMs: 8_000 })
+        const result = res ? (await res.json())?.result : null
+        if (result) return result
+      }
+      return null
+    }
+    const [sent, receipt] = await Promise.all([ask('eth_getTransactionByHash'), ask('eth_getTransactionReceipt')])
+    // Only a paint that went straight to the canvas and succeeded. Anything
+    // else could carry a picture that was never put on the wall.
+    const decoded = receipt?.status === '0x1' ? decodeCanvasTx(sent, chain) : null
     if (!decoded) return new Response('not a paint', { status: 404, headers: CORS_HEADERS })
     const png = await renderPng(decoded)
     return new Response(png, {
@@ -444,12 +480,36 @@ async function handleTagImage(url) {
         ...CORS_HEADERS,
       },
     })
-  } catch {
+  } catch (err) {
+    console.error('tag image failed', err)
     return new Response('render failed', { status: 500, headers: CORS_HEADERS })
   }
 }
 
-/** Decode paint() calldata -> { w, h, colors: Uint32Array }. */
+/**
+ * A transaction's paint, or null unless it was sent to this chain's canvas.
+ *
+ * The recipient matters: any contract can take calldata that looks like
+ * paint() and pass something else on to the canvas, so calldata sent anywhere
+ * else says nothing about what was painted.
+ */
+function decodeCanvasTx(tx, chainId) {
+  if (typeof tx?.to !== 'string' || tx.to.toLowerCase() !== CANVAS_BY_CHAIN[chainId].address.toLowerCase()) return null
+  return decodePaint(tx.input)
+}
+
+/** The colours of a Painted region from its own transaction, or null if the
+ *  transaction doesn't account for exactly what the event says was painted. */
+function regionPixels(region, tx, chainId) {
+  const paint = decodeCanvasTx(tx, chainId)
+  if (!paint) return null
+  if (paint.x !== region.x || paint.y !== region.y || paint.w !== region.w || paint.h !== region.h) return null
+  let opaque = 0
+  for (const c of paint.colors) if (c !== TRANSPARENT) opaque++
+  return opaque === region.pixelsPainted ? paint.colors : null
+}
+
+/** Decode paint() calldata -> { x, y, w, h, colors: Uint32Array }. */
 function decodePaint(inputHex) {
   if (typeof inputHex !== 'string') return null
   let hex = inputHex.startsWith('0x') ? inputHex.slice(2) : inputHex
@@ -474,7 +534,7 @@ function decodePaint(inputHex) {
     const base = colorsOff + 32 + i * 32 + 28
     colors[i] = ((args[base] << 24) | (args[base + 1] << 16) | (args[base + 2] << 8) | args[base + 3]) >>> 0
   }
-  return { w, h, colors }
+  return { x: word(0), y: word(1), w, h, colors }
 }
 
 function readUint(bytes, byteOffset) {
@@ -847,6 +907,10 @@ const CRON_TIME_BUDGET_MS = 120_000
  */
 const SCAN_CONCURRENCY = 4
 
+/** Lookups of a paint's transaction that may come back empty before its
+ *  colours are left to the frontend's chain reads. */
+const MAX_TX_MISSES = 12
+
 /** Cron interval, milliseconds. Must match the `crons` entry in wrangler.toml;
  *  used to derive the backfill rotation index from the clock. */
 const CRON_PERIOD_MS = 5 * 60_000
@@ -963,7 +1027,7 @@ async function handleSnapshotStatus(env) {
         }
       : null
   }
-  return json({ turn: Number((await env.SNAPSHOTS.get('snapshot:turn')) ?? '0'), chains })
+  return json({ turn: Number((await env.SNAPSHOTS.get('snapshot:turn')) ?? '0'), chains }, 200, 30)
 }
 
 /**
@@ -1061,7 +1125,9 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
     return spent
   }
 
-  const regions = state?.regions ?? []
+  // Copies: snapshotWorthWriting compares these with the stored ones, which
+  // must therefore stay as they were read.
+  const regions = (state?.regions ?? []).map((r) => ({ ...r }))
   let cursor = state?.cursor ?? cfg.deployBlock
   // Rewind a little each pass so a paint that landed near the previous run's
   // head, and could still have been reorged out, is re-resolved.
@@ -1156,17 +1222,21 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
     for (let j = 0; j < batch.length; j++) {
       const res = responses[j]
       if (!res) continue
-      const input = (await res.json())?.result?.input
-      const decoded = decodePaint(input)
-      // A paint tx submitted through a router or multicall would not decode
-      // here; leaving pixels null is fine, the frontend reads those from chain
-      // state as before. Marking it unavailable stops us retrying it forever.
-      if (decoded && decoded.w === batch[j].w && decoded.h === batch[j].h) {
-        batch[j].pixels = base64FromUint32(decoded.colors)
-      } else {
-        batch[j].pixels = null
-        batch[j].pixelsUnavailable = true
+      const tx = (await res.json())?.result
+      // The upstream doesn't have this transaction, now or any more. Ask again
+      // on later runs before giving up on its colours.
+      if (!tx) {
+        batch[j].txMisses = (batch[j].txMisses ?? 0) + 1
+        if (batch[j].txMisses >= MAX_TX_MISSES) batch[j].pixelsUnavailable = true
+        continue
       }
+      // A paint sent through a router, a multicall or a smart wallet has
+      // calldata that proves nothing about its colours. Leaving pixels null is
+      // fine, the frontend reads those from chain state. Marking it
+      // unavailable stops us retrying it forever.
+      const colors = regionPixels(batch[j], tx, chainId)
+      if (colors) batch[j].pixels = base64FromUint32(colors)
+      else batch[j].pixelsUnavailable = true
     }
   }
 
