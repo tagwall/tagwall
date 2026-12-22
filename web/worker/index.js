@@ -116,8 +116,30 @@ let poolCursor = 0
 const PAINT_SELECTOR = '67640514' // paint(uint32,uint32,uint32,uint32,uint32[],string,address,bytes32,uint256,uint256)
 const TRANSPARENT = 0xffffffff
 
+/** On every reply the Worker makes. Pages from the asset layer already carry
+ *  these and more, from web/public/_headers. */
+const SECURITY_HEADERS = {
+  'strict-transport-security': 'max-age=31536000',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+}
+
+function withSecurityHeaders(response) {
+  // A WebSocket upgrade can't be copied, and needs none of this.
+  if (response.webSocket || response.status === 101) return response
+  const out = new Response(response.body, response)
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!out.headers.has(name)) out.headers.set(name, value)
+  }
+  return out
+}
+
 export default {
   async fetch(request, env, ctx) {
+    return withSecurityHeaders(await this.route(request, env, ctx))
+  },
+
+  async route(request, env, ctx) {
     const url = new URL(request.url)
     if (url.pathname === '/api/app-name') {
       return handleAppName(url)
@@ -2309,9 +2331,17 @@ function handleOpsLogout() {
 }
 
 async function handleOpsPage(request, env) {
-  const headers = { ...NO_STORE, 'x-robots-tag': 'noindex', 'content-type': 'text/html; charset=utf-8' }
+  const nonce = crypto.randomUUID()
+  const headers = {
+    ...NO_STORE,
+    'x-robots-tag': 'noindex',
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy':
+      `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src 'self'; ` +
+      "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  }
   if (!env.OPS_TOKEN || opsAllowlist(env).size === 0) {
-    return new Response(OPS_PAGE('Operator sign-in is not configured on this deployment.', false), {
+    return new Response(OPS_PAGE('Operator sign-in is not configured on this deployment.', false, nonce), {
       status: 503,
       headers,
     })
@@ -2325,16 +2355,16 @@ async function handleOpsPage(request, env) {
     out.headers.set('x-robots-tag', 'noindex')
     return out
   }
-  return new Response(OPS_PAGE('', true), { status: 401, headers })
+  return new Response(OPS_PAGE('', true, nonce), { status: 401, headers })
 }
 
 /** The sign-in page. Self-contained (no bundle), talks to an injected wallet. */
-function OPS_PAGE(notice, withButton) {
+function OPS_PAGE(notice, withButton, nonce) {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>operator sign-in · tagwall</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<style>
+<style nonce="${nonce}">
   :root { color-scheme: dark; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0a0b0a; color: #e8ebe6;
     font: 15px/1.5 Inter, system-ui, sans-serif; padding: 16px; box-sizing: border-box; }
@@ -2351,7 +2381,7 @@ function OPS_PAGE(notice, withButton) {
   <p>${notice || 'Connect an operator wallet and sign a short message. Signing is free and sends no transaction.'}</p>
   ${withButton ? '<button id="go">Connect wallet and sign</button><p id="status"></p>' : ''}
 </main>
-${withButton ? `<script>
+${withButton ? `<script nonce="${nonce}">
 const btn = document.getElementById('go'), status = document.getElementById('status')
 const say = (t) => { status.textContent = t }
 btn.onclick = async () => {

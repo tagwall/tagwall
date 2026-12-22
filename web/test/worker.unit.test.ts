@@ -169,3 +169,23 @@ it('never lets an error or a missing snapshot be cached', async () => {
   expect(await get('/api/canvas/369/snapshot')).toBe('no-store')
   expect(await get('/api/canvas/status')).toBe('public, max-age=30')
 })
+
+describe('security headers', () => {
+  const get = (p: string, extra = {}): Promise<Response> => worker.fetch(new Request(`https://tagwall.io${p}`), { ...env, ...extra }, ctx)
+
+  it('go on every reply, without replacing what a page already has', async () => {
+    const api = await get('/api/canvas/status')
+    expect(api.headers.get('x-content-type-options')).toBe('nosniff')
+    const ASSETS = { fetch: async () => new Response('x', { headers: { 'strict-transport-security': 'max-age=1' } }) }
+    const page = await get('/', { ASSETS })
+    expect(page.headers.get('strict-transport-security')).toBe('max-age=1')
+  })
+  it('let the operator sign-in run only its own script, in no frame', async () => {
+    const res = await get('/ops')
+    const csp = res.headers.get('content-security-policy')!
+    const nonce = csp.match(/script-src 'nonce-([^']+)'/)![1]
+    const html = await res.text()
+    expect(html).toContain(`<style nonce="${nonce}">`)
+    expect(csp).toContain("frame-ancestors 'none'")
+  })
+})

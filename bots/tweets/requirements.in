@@ -1,0 +1,14 @@
+# Direct dependencies. requirements.txt is generated from this file, with a
+# hash for every package. After a change here, from bots/tweets:
+#
+#   uv pip compile requirements.in -o requirements.txt --generate-hashes \
+#     --python-version 3.12 --python-platform x86_64-unknown-linux-gnu \
+#     --only-binary :all: --exclude-newer <a date about three weeks ago>
+#
+# Exact pins: this runs unattended on the public repo's Actions cron,
+# so an unreviewed dependency bump must never change behaviour or pull
+# in compromised code silently.
+web3==7.16.0
+# main.py imports requests directly (retry classification); pin it
+# explicitly rather than relying on web3's transitive constraint.
+requests==2.34.2

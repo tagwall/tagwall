@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 
 import { chainColorTokens } from '../lib/chainColor'
 import { LaunchShareCard, type LaunchGraphic } from '../components/LaunchShareCard'
+import { webUrl } from '../lib/webUrl'
 
 /**
  * /tweets — copy-ready tweets for @tagwall_io_bot.
@@ -421,7 +422,7 @@ function ChainSummaryCard({ chain: c, windowDays, copiedId, onCopy }: ChainSumma
       ) : (
         <div className="queue-summary-card-peaks">
           {c.biggestByPixels && (
-            <a className="queue-summary-card-peak" href={c.biggestByPixels.txUrl} target="_blank" rel="noopener noreferrer">
+            <a className="queue-summary-card-peak" href={webUrl(c.biggestByPixels.txUrl)} target="_blank" rel="noopener noreferrer">
               <span className="queue-summary-card-peak-label">biggest by pixels</span>
               <span className="queue-summary-card-peak-detail">
                 {c.biggestByPixels.w}×{c.biggestByPixels.h} · {c.biggestByPixels.pixels.toLocaleString()} px ·{' '}
@@ -430,7 +431,7 @@ function ChainSummaryCard({ chain: c, windowDays, copiedId, onCopy }: ChainSumma
             </a>
           )}
           {c.biggestByPrice && c.biggestByPrice.txUrl !== c.biggestByPixels?.txUrl && (
-            <a className="queue-summary-card-peak" href={c.biggestByPrice.txUrl} target="_blank" rel="noopener noreferrer">
+            <a className="queue-summary-card-peak" href={webUrl(c.biggestByPrice.txUrl)} target="_blank" rel="noopener noreferrer">
               <span className="queue-summary-card-peak-label">biggest by price</span>
               <span className="queue-summary-card-peak-detail">
                 {c.biggestByPrice.w}×{c.biggestByPrice.h} · {c.biggestByPrice.pixels.toLocaleString()} px ·{' '}
@@ -895,7 +896,7 @@ export default function TweetsPage() {
                 {isFounder ? (
                   <a
                     className="share-btn share-btn-secondary"
-                    href={e.foundersUrl}
+                    href={webUrl(e.foundersUrl)}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
@@ -905,7 +906,7 @@ export default function TweetsPage() {
                   <>
                     <a
                       className="share-btn share-btn-secondary"
-                      href={e.pixelUrl}
+                      href={webUrl(e.pixelUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                     >
@@ -913,7 +914,7 @@ export default function TweetsPage() {
                     </a>
                     <a
                       className="share-btn share-btn-secondary"
-                      href={e.txUrl}
+                      href={webUrl(e.txUrl)}
                       target="_blank"
                       rel="noopener noreferrer"
                     >
