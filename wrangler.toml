@@ -12,6 +12,11 @@ compatibility_date = "2026-05-03"
 # is no longer served.
 main = "web/worker/index.js"
 
+# Only the site's own domain: the workers.dev and preview addresses would sit
+# outside the domain's rate limit.
+workers_dev = false
+preview_urls = false
+
 [build]
 command = "npm --prefix web ci && npm --prefix web run build"
 

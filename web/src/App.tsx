@@ -2,6 +2,8 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 
 import { AppLayout } from './components/AppLayout'
 import ArticlesPage from './pages/ArticlesPage'
+import GuidePage from './pages/GuidePage'
+import { GUIDES } from './lib/guides'
 import CanvasRouter from './pages/CanvasRouter'
 import EmbedPage from './pages/EmbedPage'
 import FoundersPage from './pages/FoundersPage'
@@ -63,6 +65,10 @@ export default function App() {
               wallet-free; the non-X landing for HN / Reddit traffic. */}
           <Route path="/articles" element={<ArticlesPage />} />
           <Route path="/articles/:slug" element={<ArticlesPage />} />
+          {/* Top-level pages that answer a search (lib/guides.ts). */}
+          {GUIDES.map((g) => (
+            <Route key={g.slug} path={`/${g.slug}`} element={<GuidePage guide={g} />} />
+          ))}
           {/* /tweets is an operator tool surfacing copy-ready tweets:
               cross-chain 7-day summary, per-chain weekly recaps, and
               individual notable-paint announcements. Public route

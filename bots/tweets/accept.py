@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sys
+from urllib.parse import urlsplit
 
 FILES = {
     "state.json": "bots/tweets/state.json",
@@ -25,6 +26,49 @@ MAX_BYTES = 10 * 1024 * 1024
 # A link that runs code when clicked. The site shows links from these files.
 SCRIPT_URL = re.compile(r"(javascript|data|vbscript):", re.I)
 LEADING = "".join(map(chr, range(0x21)))
+
+
+# The only sites these files ever link to. Anything else is not the scanner's
+# work, and would be shown on tagwall.io as a link to a transaction.
+HOSTS = {
+    "tagwall.io",
+    "otter.pulsechain.com",
+    "etherscan.io",
+    "basescan.org",
+    "bscscan.com",
+    "www.hyperscan.com",
+    "robinhoodchain.blockscout.com",
+}
+# An address and its host. Without a host where the start isn't plain: a host may
+# hold odd characters (a quote, say) that a looser pattern takes for its end.
+ADDRESS = re.compile(r"https?:(?://([a-z0-9.-]+)(?=[/?#\s)]|$))?", re.I | re.A)
+# The parts the site reads as lists. Another shape would break the page.
+LISTS = {"queue.json": ["entries"], "summary.json": ["chains", "founders"], "leaderboard.json": ["referrers"]}
+
+
+def foreign_url(text):
+    """A web address in the text that isn't on one of HOSTS, or None."""
+    hosts = allowed_hosts()
+    # What a browser makes of the whole text as one address, and a tweet or
+    # QUEUE.md with addresses among the words.
+    whole = re.sub(r"[\t\r\n]", "", text).lstrip(LEADING)
+    if re.match(r"[/\\]{2}", whole):
+        return whole
+    first = ADDRESS.match(whole)
+    for found in [first] * bool(first) + list(ADDRESS.finditer(re.sub(r"[\t\r]", "", text))):
+        if not found[1] or found[1].lower() not in hosts:
+            return found.string[found.start() :]
+    return None
+
+
+def allowed_hosts():
+    # Mirror operators: the bot links to your site if you set this.
+    own = urlsplit(os.environ.get("TAGWALL_BASE_URL") or "").hostname
+    return HOSTS | ({own} if own else set())
+
+
+def not_a_number(name):
+    raise ValueError(f"contains {name}")
 
 
 def is_script_url(text):
@@ -54,11 +98,20 @@ def check(path, name):
     with open(path, encoding="utf-8") as f:
         text = f.read()
     if name.endswith(".json"):
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=not_a_number)
         if not isinstance(data, (dict, list)):
             raise ValueError(f"{name}: not an object or a list")
         if any(is_script_url(s) for s in strings(data)):
             raise ValueError(f"{name}: contains a script link")
+        for key in LISTS.get(name, []):
+            if not isinstance(data, dict) or not isinstance(data.get(key), list):
+                raise ValueError(f"{name}: {key} is not a list")
+        texts = strings(data)
+    else:
+        texts = [text]
+    for item in texts:
+        if (url := foreign_url(item)) is not None:
+            raise ValueError(f"{name}: links to an unknown site: {url[:80]!r}")
 
 
 def accept(source, root):

@@ -142,6 +142,8 @@ export function AppLayout() {
             <Link to="/founders" className="site-footer-articles">founders</Link>
             {' · '}
             <Link to="/replay" className="site-footer-articles">replay the wall</Link>
+            {' · '}
+            <Link to="/best-r-place-alternatives" className="site-footer-articles">r/place alternatives</Link>
           </small>
           <small className="site-footer-build" title={`Built ${__BUILD_TIME__}`}>
             build {formatBuildTime(__BUILD_TIME__)} · <code>{__BUILD_COMMIT__}</code>

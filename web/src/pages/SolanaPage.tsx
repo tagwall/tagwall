@@ -294,7 +294,7 @@ export default function SolanaPage() {
         const referrer =
           referrerRaw && isValidSolanaAddress(referrerRaw)
             ? new PublicKey(referrerRaw)
-            : sharedReferrer
+            : undefined // cleared by the visitor, so nobody: not the ?ref= one
 
         // Instruction groups, one per eventual transaction. Deps (tile
         // inits + link registration) must land before any paint; paints
@@ -385,7 +385,9 @@ export default function SolanaPage() {
           bh: Blockhash,
         ) => {
           const sig = await conn.sendRawTransaction(tx.serialize())
-          await conn.confirmTransaction({ signature: sig, ...bh }, 'confirmed')
+          // Resolves for a transaction that failed on chain, too.
+          const { value } = await conn.confirmTransaction({ signature: sig, ...bh }, 'confirmed')
+          if (value.err) throw new Error(`transaction ${sig} failed on chain: ${JSON.stringify(value.err)}`)
           done++
           setPhase({ step: 'sending', done, total })
           return sig
@@ -447,7 +449,7 @@ export default function SolanaPage() {
         setPhase({ step: 'error', message })
       }
     },
-    [wallet, selectedPlan, config, quote, draft, paint, refetch, tileMap, fidelity, sharedReferrer, wireProfile, altTables],
+    [wallet, selectedPlan, config, quote, draft, paint, refetch, tileMap, fidelity, wireProfile, altTables],
   )
 
   /* ------------------------------ render ----------------------------- */

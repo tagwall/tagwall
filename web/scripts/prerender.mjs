@@ -40,6 +40,7 @@ function page(p) {
     `<meta property="og:url" content="${esc(url)}" />`,
     p.image ? `<meta property="og:image" content="${esc(SITE + p.image)}" />` : '',
     `<meta name="twitter:card" content="summary_large_image" />`,
+    p.jsonLd ? `<script type="application/ld+json">${JSON.stringify(JSON.parse(p.jsonLd)).replace(/</g, '\\u003c')}</script>` : '',
   ]
     .filter(Boolean)
     .join('\n    ')
@@ -131,25 +132,28 @@ if (!home.includes('rel="canonical"') || home.includes('<div id="root"></div>'))
 writeFileSync(join(DIST, 'index.html'), home)
 
 // <lastmod> is the date of the last commit touching each page's source, or
-// the build date when git isn't available or the source is uncommitted.
+// the build date when the source is uncommitted. Cloudflare builds from a
+// clone of just the last commit, which would date every page to that one, so
+// fetch the rest of the history first. No history, no <lastmod>: a wrong date
+// is worse than none.
+const git = (...args) =>
+  execFileSync('git', args, { cwd: WEB, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 60_000 }).trim()
 const today = new Date().toISOString().slice(0, 10)
-function lastmod(...paths) {
-  try {
-    const out = execFileSync('git', ['log', '-1', '--format=%cs', '--', ...paths], {
-      cwd: WEB,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-    return out || today
-  } catch {
-    return today
-  }
+let history = false
+try {
+  if (git('rev-parse', '--is-shallow-repository') === 'true') git('fetch', '--unshallow', '--filter=blob:none', '--quiet')
+  history = git('rev-parse', '--is-shallow-repository') === 'false'
+} catch {
+  console.warn('prerender: no git history, leaving <lastmod> out of the sitemap')
 }
+const lastmod = (...paths) => (history ? `<lastmod>${git('log', '-1', '--format=%cs', '--', ...paths) || today}</lastmod>` : '')
 const articleFiles = readdirSync(join(WEB, 'content', 'articles')).filter((f) => f.endsWith('.md'))
+const guideFiles = readdirSync(join(WEB, 'content', 'guides'))
 function sourceOf(path) {
   if (path === '/') return ['index.html', 'src']
   if (path === '/articles') return ['content/articles', 'src/pages/ArticlesPage.tsx']
   if (path === '/replay') return ['src/pages/ReplayPage.tsx', 'src/components/ReplayIntro.tsx']
+  if (guideFiles.includes(`${path.slice(1)}.html`)) return [`content/guides/${path.slice(1)}.html`]
   const slug = path.replace('/articles/', '')
   const file = articleFiles.find((f) => f.replace(/^\d+-/, '').replace(/\.md$/, '') === slug)
   if (!file) throw new Error(`prerender: no source file for ${path}`)
@@ -160,7 +164,7 @@ const urls = ['/', ...all.map((p) => p.path)]
 writeFileSync(
   join(DIST, 'sitemap.xml'),
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls
-    .map((u) => `  <url><loc>${esc(SITE + u)}</loc><lastmod>${lastmod(...sourceOf(u))}</lastmod></url>`)
+    .map((u) => `  <url><loc>${esc(SITE + u)}</loc>${lastmod(...sourceOf(u))}</url>`)
     .join('\n')}\n</urlset>\n`,
 )
 // /api/ stays disallowed: every request there is a paid Worker invocation
@@ -186,6 +190,9 @@ const llms = [
   ...all
     .filter((p) => p.path.startsWith('/articles/'))
     .map((p) => `- [${p.title.replace(/ · tagwall$/, '')}](${SITE}${p.path}): ${p.description}`),
+  ...all
+    .filter((p) => guideFiles.includes(`${p.path.slice(1)}.html`))
+    .map((p) => `- [${p.title}](${SITE}${p.path}): ${p.description}`),
   '- [Source code](https://github.com/tagwall/tagwall)',
   '',
   '## Contact',
@@ -199,4 +206,4 @@ const llms = [
 writeFileSync(join(DIST, 'llms.txt'), llms)
 
 rmSync(SSR, { recursive: true, force: true })
-console.log(`prerender: ${all.length} article pages, home intro, sitemap with ${urls.length} URLs, robots.txt, llms.txt`)
+console.log(`prerender: ${all.length} pages, home intro, sitemap with ${urls.length} URLs, robots.txt, llms.txt`)

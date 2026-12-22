@@ -83,13 +83,20 @@ def _render(user: str, p: dict) -> tuple[str, str]:
     lines.append(f"- painter: `{p['painter']}`")
     link = p.get("link")
     if link:
-        # Painter-supplied URL. Shown verbatim (no auto-link markdown) since
-        # it's arbitrary content in the operator's private alert feed.
+        # Painter-supplied URL, shown as text and never as a link: Discussions
+        # are as public as the repo.
         # A backtick would end the code formatting and let the rest of the
         # link act as markdown, so anything but plain characters is encoded.
         lines.append(f"- link: `{urllib.parse.quote(link, safe=LINK_SAFE)}`")
     lines.append(f"- [view pixel]({p['pixelUrl']}) · [tx]({p['txUrl']})")
     return title, "\n".join(lines) + "\n"
+
+
+def _render_unlisted(user: str, unlisted: dict) -> tuple[str, str]:
+    counts = ", ".join(f"{int(n)} on {chain}" for chain, n in unlisted.items())
+    base = (os.environ.get("TAGWALL_BASE_URL") or "https://tagwall.io").rstrip("/")
+    title = f"🎨 {sum(int(n) for n in unlisted.values())} more paints without an alert of their own"
+    return title, f"@{user} there were too many new paints to list: {counts}.\n\nLook at the wall itself: {base}\n"
 
 
 def main() -> int:
@@ -100,7 +107,8 @@ def main() -> int:
 
     try:
         with open(NEW_PAINTS_FILE) as f:
-            paints = json.load(f).get("paints", [])
+            data = json.load(f)
+        paints, unlisted = data.get("paints", []), data.get("unlisted") or {}
     except FileNotFoundError:
         print("[notify] no new_paints.json; nothing to post")
         return 0
@@ -128,8 +136,10 @@ def main() -> int:
             return 0
 
     posted = 0
-    for p in paints:
-        title, body = _render(user, p)
+    posts = [(p.get("tx"), *_render(user, p)) for p in paints]
+    if unlisted:
+        posts.append(("the rest", *_render_unlisted(user, unlisted)))
+    for what, title, body in posts:
         if dry:
             print(f"[notify DRY] TITLE: {title}\n{body}")
             posted += 1
@@ -144,9 +154,9 @@ def main() -> int:
             )
             posted += 1
         except Exception as err:
-            print(f"[notify] post failed for {p.get('tx')}: {err}", file=sys.stderr)
+            print(f"[notify] post failed for {what}: {err}", file=sys.stderr)
 
-    print(f"[notify] posted {posted}/{len(paints)} paint alert(s)")
+    print(f"[notify] posted {posted}/{len(posts)} paint alert(s)")
     return 0
 
 

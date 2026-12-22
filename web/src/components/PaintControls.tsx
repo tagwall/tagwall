@@ -17,17 +17,12 @@ import {
   SMALL_BLOCK_PIXEL_LIMIT,
   HYPEREVM_BIG_BLOCKS_DOC_URL,
 } from '../lib/hyperevmBigBlocks'
+import { SLIPPAGE_BPS } from '../lib/chunkFunding'
 import { MAX_ZOOM } from '../lib/zoom'
 import { DrawTools } from './DrawTools'
 import { Minimap } from './Minimap'
 import { ShareDraft } from './ShareDraft'
 
-// Slippage buffer applied to the quoted cost when building `maxTotalCost`
-// and `msg.value`. Protects against a concurrent paint landing in the same
-// block and shifting per-pixel prices up. 10% matches the overwrite premium
-// so a single-block race can always be covered; anything multi-block is a
-// user-retry scenario anyway.
-const SLIPPAGE_BPS = 1_000n
 const BPS = 10_000n
 
 // Reserve-multiplier bounds. Mirrors Canvas.sol constants: BPS (10000 = 1.0x
@@ -64,6 +59,8 @@ interface Props {
   submitStatus: 'idle' | 'pending' | 'confirming' | 'success' | 'error'
   submitError: string | null
   txHash?: `0x${string}`
+  /** Shown while a sent paint is being waited for. */
+  submitNote?: string | null
   /** Chunk progress during a multi-tx sequential paint. Null on single-tx paths. */
   batchProgress?: { done: number; total: number } | null
   /** True when the connected wallet + chain support EIP-5792 atomic batching. */
@@ -222,6 +219,7 @@ export function PaintControls({
   canSubmit,
   submitStatus,
   submitError,
+  submitNote = null,
   txHash,
   onSubmit,
   disabledReason,
@@ -463,6 +461,7 @@ export function PaintControls({
   // Referrer errors render inline under the referrer input (pc-field-err),
   // not in the shared status line; that way the user sees the message right
   // where they typed the bad value.
+  else if (submitStatus === 'confirming' && submitNote) statusLine = { kind: 'info', text: submitNote }
   else if (submitStatus === 'confirming' && txHash)
     statusLine = { kind: 'info', text: `Tx ${shortenHash(txHash)} broadcast; waiting for a block.` }
   else if (batchProgress && batchProgress.total > 1 && submitStatus !== 'idle' && submitStatus !== 'success')
@@ -888,7 +887,7 @@ export function PaintControls({
               <div className="pz-cta-meta">
                 {maxTotalCost !== null && (
                   <div className={`pz-cta-meta-line ${needsBatching ? 'pz-cost-warn' : ''}`}>
-                    up to {formatCost(maxTotalCost)} <span className="token">{nativeSymbol}</span> w/ 10% slip
+                    up to {formatCost(maxTotalCost)} <span className="token">{nativeSymbol}</span> w/ {Number(SLIPPAGE_BPS) / 100}% slip
                   </div>
                 )}
                 {chunksMessage && (

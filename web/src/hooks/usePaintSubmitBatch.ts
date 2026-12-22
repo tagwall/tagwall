@@ -1,21 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { encodeFunctionData, type Address, type Hex } from 'viem'
 import { useQueryClient } from '@tanstack/react-query'
-import {
-  useAccount,
-  useCapabilities,
-  usePublicClient,
-  useSendCalls,
-  useWaitForCallsStatus,
-  useWaitForTransactionReceipt,
-  useWriteContract,
-} from 'wagmi'
+import { useAccount, useCapabilities, useConfig, usePublicClient, useSendCalls, useWriteContract } from 'wagmi'
+import { waitForCallsStatus } from 'wagmi/actions'
 
 import { canvasAddress, canvasAbi } from '../contracts/canvas'
 import { chainNeedsExplicitGas } from '../lib/chainCaps'
 import { chunkDraft, isTransparent, TRANSPARENT, type PaintChunk } from '../lib/chunkDraft'
-import { allocateChunkFunding, chunkCostWeights, QUOTE_BATCH_BYTES } from '../lib/chunkFunding'
+import { allocateChunkFunding, chunkCostWeights, chunkQuotes, QUOTE_BATCH_BYTES, SLIPPAGE_BPS } from '../lib/chunkFunding'
 import { decodeCanvasError, type DecodedCanvasError } from '../lib/decodeCanvasError'
+import { settleCalls, settleTransaction, type ReceiptClient, type Settled } from '../lib/settlePaint'
 import { useViewerChainId } from '../lib/viewerChain'
 import type { PaintDraft } from './usePaintDraft'
 import { TILE_SIZE } from './useTilePixels'
@@ -48,7 +42,8 @@ export interface PaintSubmitBatchArgs {
    * with no charge, so a retry after a partial paint pays only for the
    * pixels that actually changed. Worth the multicall round-trip when
    * the user is intentionally retrying; default off for fresh paints
-   * where every pixel is dirty by definition.
+   * where every pixel is dirty by definition. Done regardless after a
+   * paint that only partly went through.
    */
   skipUnchanged?: boolean
 }
@@ -86,11 +81,16 @@ export interface PaintSubmitBatchArgs {
  * (those pixels aren't being repainted, so their link is whatever was
  * already there). The masked pixels get NO link change. Pixels that
  * DO get repainted use the user's new link as part of the paint call.
+ *
+ * `justPainted` ("x,y" to colour) is what our own receipts already prove, for
+ * the public RPCs that lag a few blocks behind them. Throws if any pixel
+ * can't be read: guessing would mean paying for it again.
  */
 async function maskUnchangedPixels(
   publicClient: NonNullable<ReturnType<typeof usePublicClient>>,
   draft: PaintDraft,
   canvasAddr: Address,
+  justPainted: ReadonlyMap<string, number>,
 ): Promise<{ colors: number[]; skipped: number }> {
   const { x, y, w, h, colors } = draft
   const reads = []
@@ -122,7 +122,12 @@ async function maskUnchangedPixels(
   for (let k = 0; k < readIndex.length; k++) {
     const i = readIndex[k]
     const r = results[k]
-    if (!r || r.status !== 'success') continue
+    if (!r || r.status !== 'success') throw new Error('pixelAt read failed')
+    if (justPainted.get(`${x + (i % w)},${y + Math.floor(i / w)}`) === (masked[i] & 0x00ffffff)) {
+      masked[i] = TRANSPARENT
+      skipped++
+      continue
+    }
     // pixelAt returns (uint24 color, uint256 lastPrice, uint32 linkId).
     // An earlier version of this code assumed a fourth `lastPaintedAt`
     // field and read tuple[2] as if it were a timestamp — that's actually
@@ -146,6 +151,19 @@ async function maskUnchangedPixels(
   return { colors: masked, skipped }
 }
 
+interface PaintState {
+  /** pending: a wallet prompt is open. confirming: sent, no receipt yet. */
+  status: 'idle' | 'pending' | 'confirming' | 'success' | 'error'
+  progress: { done: number; total: number } | null
+  hash: Hex | null
+  decodedError: DecodedCanvasError | null
+  note: string | null
+}
+const IDLE: PaintState = { status: 'idle', progress: null, hash: null, decodedError: null, note: null }
+
+/** How long our own receipts are trusted over what an RPC says. */
+const RECENT_MS = 120_000
+
 export function usePaintSubmitBatch() {
   // Intended chain = the viewer chain (what the user is looking at and was
   // quoted on). The wallet's actual chain (`useAccount().chainId`, NOT
@@ -162,54 +180,10 @@ export function usePaintSubmitBatch() {
   const queryClient = useQueryClient()
   const publicClient = usePublicClient({ chainId })
 
-  // Single-tx path (always available).
-  const {
-    writeContractAsync,
-    data: writeHash,
-    error: writeError,
-    isPending: writePending,
-    reset: resetWrite,
-  } = useWriteContract()
-
-  // Wait for the broadcast tx to actually mine. Previously we treated
-  // "hash returned" as terminal success, which meant the UI skipped the
-  // broadcast→mined window entirely — the button flipped from
-  // "Confirm in wallet…" straight to "Tagged. Go again?" before the
-  // transaction had even been included in a block. Now:
-  //   writePending === true    → wallet prompt is open (status: 'pending')
-  //   writeHash set + tx mining → status: 'confirming'
-  //   receipt.isSuccess         → status: 'success'
-  //   receipt.isError           → status: 'error'
-  const {
-    data: writeReceipt,
-    isLoading: writeReceiptLoading,
-    isSuccess: writeReceiptSuccess,
-    error: writeReceiptError,
-  } = useWaitForTransactionReceipt({
-    hash: writeHash,
-    query: { enabled: !!writeHash },
-  })
-  const writeConfirming = !!writeHash && writeReceiptLoading
-  const writeConfirmed = !!writeHash && writeReceiptSuccess
-  const writeConfirmError = writeError ?? writeReceiptError ?? null
-
-  // Multi-tx path (EIP-5792). The hook is initialised even when we don't
-  // need it; wagmi handles the no-op case.
-  const {
-    sendCallsAsync,
-    data: sendCallsId,
-    error: sendCallsError,
-    isPending: sendCallsPending,
-    reset: resetSendCalls,
-  } = useSendCalls()
-
-  const {
-    data: callsStatus,
-    isLoading: callsStatusLoading,
-    error: callsStatusError,
-  } = useWaitForCallsStatus({
-    id: sendCallsId?.id,
-  })
+  const config = useConfig()
+  const { writeContractAsync } = useWriteContract()
+  // EIP-5792, one signature for several transactions.
+  const { sendCallsAsync } = useSendCalls()
 
   // Feature-detect EIP-5792 + atomic support for the connected chain.
   // wagmi types `useCapabilities` as `{[chainId: string]: Capabilities}` or
@@ -224,491 +198,363 @@ export function usePaintSubmitBatch() {
     (capabilities as Record<string | number, { atomic?: { status?: string } }> | undefined)?.[chainId]
       ?.atomic?.status === 'supported'
 
-  const [state, setState] = useState<{
-    status: 'idle' | 'pending' | 'confirming' | 'success' | 'error'
-    progress: { done: number; total: number } | null
-    hash: Hex | null
-    decodedError: DecodedCanvasError | null
-  }>({
-    status: 'idle',
-    progress: null,
-    hash: null,
-    decodedError: null,
-  })
+  const [state, setState] = useState<PaintState>(IDLE)
 
-  // Sync single-tx (writeContract) state → hook state.
-  useEffect(() => {
-    if (writePending) {
-      setState((s) => ({ ...s, status: 'pending' }))
-    } else if (writeError) {
-      setState((s) => ({ ...s, status: 'error', decodedError: decodeCanvasError(writeError) }))
-    } else if (writeReceipt?.status === 'reverted') {
-      setState((s) => ({
-        ...s,
-        status: 'error',
-        decodedError: {
-          friendly: 'Transaction reverted on-chain. Re-quote and retry; the canvas state may have shifted.',
-          raw: `tx ${writeReceipt.transactionHash} reverted`,
-        },
-      }))
-    } else if (writeConfirmed) {
-      setState((s) => ({ ...s, status: 'success', hash: writeHash ?? null }))
-    } else if (writeConfirming) {
-      setState((s) => ({ ...s, status: 'confirming', hash: writeHash ?? null }))
-    } else if (writeConfirmError) {
-      setState((s) => ({ ...s, status: 'error', decodedError: decodeCanvasError(writeConfirmError) }))
-    }
-  }, [
-    writePending,
-    writeConfirming,
-    writeConfirmed,
-    writeError,
-    writeConfirmError,
-    writeReceipt,
-    writeHash,
-  ])
+  // One paint at a time. `run` is the number of the paint whose progress is on
+  // screen; reset() moves it on, and what's left of the old one then finishes
+  // quietly, without prompting for its remaining parts.
+  const run = useRef(0)
+  const busy = useRef(false)
 
-  // Sync EIP-5792 (sendCalls) state → hook state.
-  useEffect(() => {
-    if (sendCallsPending) {
-      setState((s) => ({ ...s, status: 'pending' }))
-    } else if (sendCallsError) {
-      setState((s) => ({ ...s, status: 'error', decodedError: decodeCanvasError(sendCallsError) }))
-    }
-  }, [sendCallsPending, sendCallsError])
+  // What went through of a paint that didn't go through in full. Until a paint
+  // completes, the next one on this chain checks the wall first and leaves out
+  // what is already there.
+  const partial = useRef<{ chainId: number; at: number; pixels: Map<string, number> } | null>(null)
 
-  useEffect(() => {
-    if (callsStatusLoading) {
-      setState((s) => ({ ...s, status: 'confirming' }))
-    } else if (callsStatus?.status === 'success') {
-      setState((s) => ({ ...s, status: 'success' }))
-    } else if (callsStatus?.status === 'failure') {
-      setState((s) => ({
-        ...s,
-        status: 'error',
-        decodedError: {
-          friendly: 'Batch paint failed on-chain. Some chunks may not have landed; re-quote and retry.',
-          raw: 'atomic batch failed',
-        },
-      }))
-    } else if (callsStatusError) {
-      setState((s) => ({ ...s, status: 'error', decodedError: decodeCanvasError(callsStatusError) }))
-    }
-  }, [callsStatus, callsStatusLoading, callsStatusError])
-
-  // Remember the submitted stamp rect so the success-invalidation path
-  // can scope tile refetches to just the tiles the paint touched. Writing
-  // this in a ref (not state) keeps the submit() flow from causing a
-  // re-render loop: we set it before the tx lands and read it when the
-  // success effect fires.
-  const lastSubmittedRect = useRef<
-    { x: number; y: number; w: number; h: number } | null
-  >(null)
-
-  // Invalidate caches after any successful paint so the canvas + feed
-  // catch up without a page reload. Tile invalidation is TARGETED —
-  // only tiles whose rect overlaps the just-painted region are
-  // refetched. Previously we invalidated all 70 tiles, which on a
-  // fully-loaded canvas kicked off 70 concurrent multicalls and drove
-  // the tab past 4 GB every time a paint landed.
-  useEffect(() => {
-    if (state.status !== 'success') return
-
-    const rect = lastSubmittedRect.current
-
-    // One invalidation pass: canvas regions, leaderboard, and (if known)
-    // only the tiles the paint touched.
-    const runInvalidation = () => {
-      queryClient.invalidateQueries({ queryKey: ['painted-regions'] })
-      queryClient.invalidateQueries({ queryKey: ['leaderboard-pixels'] })
-      if (rect) {
-        const tx0 = Math.floor(rect.x / TILE_SIZE)
-        const ty0 = Math.floor(rect.y / TILE_SIZE)
-        const tx1 = Math.ceil((rect.x + rect.w) / TILE_SIZE)
-        const ty1 = Math.ceil((rect.y + rect.h) / TILE_SIZE)
-        const pending = new Set<string>()
-        for (let ty = ty0; ty < ty1; ty++) {
-          for (let tx = tx0; tx < tx1; tx++) pending.add(`${tx},${ty}`)
-        }
+  /**
+   * Refetch the wall where this paint touched it. Only those tiles: refetching
+   * all 70 on a loaded canvas drove the tab past 4 GB. Now, and again a few
+   * times, because the block that was just mined is often not yet queryable
+   * on the load-balanced public RPCs.
+   */
+  const refreshWall = useCallback(
+    (rect: { x: number; y: number; w: number; h: number }) => {
+      const tx0 = Math.floor(rect.x / TILE_SIZE)
+      const ty0 = Math.floor(rect.y / TILE_SIZE)
+      const tx1 = Math.ceil((rect.x + rect.w) / TILE_SIZE)
+      const ty1 = Math.ceil((rect.y + rect.h) / TILE_SIZE)
+      const refresh = () => {
+        queryClient.invalidateQueries({ queryKey: ['painted-regions'] })
+        queryClient.invalidateQueries({ queryKey: ['leaderboard-pixels'] })
         queryClient.invalidateQueries({
-          predicate: (q) => {
-            const k = q.queryKey
-            if (!Array.isArray(k) || k[0] !== 'tile-pixels') return false
-            const tx = k[3]
-            const ty = k[4]
-            if (typeof tx !== 'number' || typeof ty !== 'number') return false
-            return pending.has(`${tx},${ty}`)
-          },
+          predicate: ({ queryKey: k }) =>
+            Array.isArray(k) &&
+            k[0] === 'tile-pixels' &&
+            typeof k[3] === 'number' &&
+            typeof k[4] === 'number' &&
+            k[3] >= tx0 &&
+            k[3] < tx1 &&
+            k[4] >= ty0 &&
+            k[4] < ty1,
         })
       }
-    }
-
-    // Fire immediately, then re-run a few times. The just-mined block is
-    // often not yet queryable on the load-balanced public RPC, so the
-    // first eth_getLogs scan can miss the new paint — this is why a manual
-    // refresh "fixed" it. The retries ride out that indexing lag so the
-    // paint appears on its own within a few seconds, no manual refresh.
-    runInvalidation()
-    const timers = [2500, 6000, 12000].map((ms) =>
-      window.setTimeout(runInvalidation, ms),
-    )
-    return () => timers.forEach((t) => window.clearTimeout(t))
-  }, [state.status, queryClient])
+      refresh()
+      for (const ms of [2500, 6000, 12000]) window.setTimeout(refresh, ms)
+    },
+    [queryClient],
+  )
 
   const submit = useCallback(
     async (args: PaintSubmitBatchArgs) => {
       if (!address) throw new Error('Wallet not connected')
-
-      // Hard pre-send guards. Both `writeContractAsync` and
-      // `sendCallsAsync` below also pin the chain, but the wallet's REAL
-      // chain (useAccount().chainId) can sit on a network wagmi never
-      // configured; abort with a clear error instead of letting any
-      // wallet-side fallback broadcast on the wrong chain.
-      if (!canvasAddr) {
-        setState({
-          status: 'error',
-          progress: null,
-          hash: null,
-          decodedError: {
-            friendly: 'tagwall has no canvas deployment on this chain. Switch chains to paint.',
-            raw: `no canvas address for chain ${chainId}`,
-          },
-        })
-        return
+      if (busy.current) return
+      busy.current = true
+      const mine = ++run.current
+      const onScreen = () => run.current === mine
+      const show = (next: Partial<PaintState>) => {
+        if (onScreen()) setState((s) => ({ ...s, ...next }))
       }
-      if (walletChainId !== chainId) {
-        setState({
-          status: 'error',
-          progress: null,
-          hash: null,
-          decodedError: {
-            friendly:
-              `Your wallet is on chain ${walletChainId ?? 'unknown'} but this canvas is on chain ${chainId}. ` +
-              'Switch your wallet to the matching chain and re-quote.',
-            raw: `wallet chain ${walletChainId} != viewer chain ${chainId}`,
-          },
-        })
-        return
+      const fail = (friendly: string, raw: string, progress: PaintState['progress'] = null) =>
+        show({ status: 'error', progress, hash: null, note: null, decodedError: { friendly, raw } })
+      try {
+        await paint()
+      } finally {
+        if (onScreen()) busy.current = false
       }
 
-      // Stash the draft rect so the success effect can scope its tile
-      // invalidation to only the tiles this paint touches.
-      lastSubmittedRect.current = {
-        x: args.draft.x,
-        y: args.draft.y,
-        w: args.draft.w,
-        h: args.draft.h,
-      }
-
-      // Smart-retry pre-flight: when caller asks to skip unchanged,
-      // read current pixelAt for every draft pixel and mask any whose
-      // color already matches as transparent. Contract treats high-
-      // byte 0xFF as transparent and skips them with zero charge.
-      let workingDraft = args.draft
-      if (args.skipUnchanged && publicClient) {
-        try {
-          const { colors: masked } = await maskUnchangedPixels(publicClient, args.draft, canvasAddr)
-          workingDraft = { ...args.draft, colors: masked }
-        } catch (e) {
-          // If the pre-flight fails (RPC blip, multicall not present),
-          // fall back to the unmodified draft. The user pays for
-          // everything; unfortunate but better than failing the retry.
-          console.warn('skipUnchanged pre-flight failed, falling back:', e)
-        }
-      }
-
-      const chunks = chunkDraft(workingDraft, args.maxPixelsPerTx)
-      if (chunks.length === 0) {
-        // Every pixel is transparent, or (on a "Finish paint" retry)
-        // already on the wall in the right colour. The contract would
-        // revert EmptyStamp, so say so instead of opening the wallet.
-        setState({
-          status: 'error',
-          progress: null,
-          hash: null,
-          decodedError: {
-            friendly: args.skipUnchanged
-              ? 'Every pixel of this tag is already on the wall. Nothing left to pay for.'
-              : 'There are no visible pixels to paint.',
-            raw: 'no opaque pixels after chunking',
-          },
-        })
-        return
-      }
-      const reserveBps = args.reserveMultiplierBps ?? BPS
-
-      // Proportional allocation of max cost + msg.value per chunk, weighted by
-      // each chunk's LIVE on-chain quote rather than its pixel count. Pixel-
-      // count weighting under-funds bands that cover pricier (recently-painted)
-      // pixels and reverts PriceAboveMax even when the aggregate is sufficient;
-      // see chunkCostWeights for the full rationale. We split against the
-      // CONSTANT total weight (not a running remainder) so the per-chunk shares
-      // sum to the caller-supplied total within floor rounding; the last chunk
-      // gets whatever's left to absorb the few-wei rounding residue.
-      // wagmi bundles its own copy of viem, so its PublicClient is nominally a
-      // distinct type from the top-level viem one chunkCostWeights is typed
-      // against (identical shape, different module identity). Cast across that
-      // boundary; the runtime object is the same multicall-capable client.
-      const weights = await chunkCostWeights(
-        publicClient as unknown as Parameters<typeof chunkCostWeights>[0],
-        chunks,
-        canvasAddr,
-      )
-      const funding = allocateChunkFunding({
-        chunks,
-        weights,
-        value: args.value,
-        maxTotalCost: args.maxTotalCost,
-      })
-
-      const chunkCalls = chunks.map((chunk, i) => {
-        const { value: chunkValue, maxTotalCost: chunkMax } = funding[i]
-
-        const data = encodeFunctionData({
-          abi: canvasAbi,
-          functionName: 'paint',
-          args: [
-            chunk.x,
-            chunk.y,
-            chunk.w,
-            chunk.h,
-            chunk.colors as readonly number[],
-            args.link,
-            args.referrer ?? ('0x0000000000000000000000000000000000000000' as Address),
-            '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex,
-            chunkMax,
-            reserveBps,
-          ],
-        })
-
-        return {
-          chunk,
-          data,
-          value: chunkValue,
-          maxTotalCost: chunkMax,
-        }
-      })
-
-      resetWrite()
-      resetSendCalls()
-      setState({
-        status: 'pending',
-        progress: { done: 0, total: chunkCalls.length },
-        hash: null,
-        decodedError: null,
-      })
-
-      // Some chains (Arbitrum Orbit, e.g. Robinhood 4663) report a 2^50
-      // block gas limit that injected wallets fall back to when they can't
-      // self-estimate, so the wallet shows a nonsensical multi-thousand-ETH
-      // fee and "network fee unavailable". Pre-estimate via the RPC and hand
-      // the wallet an explicit limit so it shows the true fee. Best-effort:
-      // on estimate failure, return no override and let the wallet estimate
-      // (the working default on every other chain). The +50% headroom
-      // absorbs Arbitrum L1-fee variance between estimate and inclusion;
-      // unused gas is refunded, so over-estimating only affects the max.
-      const gasFor = async (
-        data: Hex,
-        txValue: bigint,
-      ): Promise<{
-        gas?: bigint
-        maxFeePerGas?: bigint
-        maxPriorityFeePerGas?: bigint
-      }> => {
-        if (!chainNeedsExplicitGas(chainId) || !publicClient || !address || !canvasAddr) {
-          return {}
-        }
-        try {
-          const [est, gasPrice] = await Promise.all([
-            publicClient.estimateGas({
-              account: address,
-              to: canvasAddr,
-              data,
-              value: txValue,
-            }),
-            publicClient.getGasPrice(),
-          ])
-          // Pin the fee fields too, not just the gas limit. Arbitrum Orbit
-          // has no priority fee (eth_maxPriorityFeePerGas = 0), and the
-          // wallet's own attempt to fetch fee data for this unrecognised
-          // chain fails, which is what leaves "network fee unavailable".
-          // Supplying maxFeePerGas + maxPriorityFeePerGas gives the wallet
-          // everything it needs to render the real fee. maxFee at 2x the
-          // current price is headroom against base-fee movement; Arbitrum
-          // charges the base fee and refunds the rest, so it's not extra cost.
-          return {
-            gas: (est * 3n) / 2n,
-            maxFeePerGas: gasPrice * 2n,
-            maxPriorityFeePerGas: 0n,
-          }
-        } catch {
-          return {}
-        }
-      }
-
-      // Fast path: single chunk, use writeContract for a clean UX.
-      if (chunkCalls.length === 1) {
-        const c = chunkCalls[0]
-        try {
-          await writeContractAsync({
-            address: canvasAddr,
-            abi: canvasAbi,
-            chainId,
-            functionName: 'paint',
-            args: [
-              c.chunk.x,
-              c.chunk.y,
-              c.chunk.w,
-              c.chunk.h,
-              c.chunk.colors as readonly number[],
-              args.link,
-              args.referrer ?? ('0x0000000000000000000000000000000000000000' as Address),
-              '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex,
-              c.maxTotalCost,
-              reserveBps,
-            ],
-            value: c.value,
-            ...(await gasFor(c.data, c.value)),
-          })
-        } catch (e) {
-          setState({
-            status: 'error',
-            progress: null,
-            hash: null,
-            decodedError: decodeCanvasError(e),
-          })
-        }
-        return
-      }
-
-      // Multi-chunk path. EIP-5792 if the chain+wallet support atomic;
-      // otherwise sequential signatures.
-      if (canAtomicBatch) {
-        try {
-          await sendCallsAsync({
-            chainId,
-            calls: chunkCalls.map((c) => ({
-              to: canvasAddr,
-              data: c.data,
-              value: c.value,
-            })),
-          })
-          // useWaitForCallsStatus picks up the id and transitions state.
-        } catch (e) {
-          setState({
-            status: 'error',
-            progress: null,
-            hash: null,
-            decodedError: decodeCanvasError(e),
-          })
-        }
-        return
-      }
-
-      // Sequential fallback: N signatures, one per chunk. Track which
-      // chunks were broadcast so a mid-stream cancel can scope its
-      // tile invalidation to the partial set + tell the user which
-      // chunks landed and which never went out.
-      const broadcastChunks: PaintChunk[] = []
-      for (let i = 0; i < chunkCalls.length; i++) {
-        const c = chunkCalls[i]
-        setState((s) => ({
-          ...s,
-          status: 'pending',
-          progress: { done: i, total: chunkCalls.length },
-        }))
-        try {
-          const hash = await writeContractAsync({
-            address: canvasAddr,
-            abi: canvasAbi,
-            chainId,
-            functionName: 'paint',
-            args: [
-              c.chunk.x,
-              c.chunk.y,
-              c.chunk.w,
-              c.chunk.h,
-              c.chunk.colors as readonly number[],
-              args.link,
-              args.referrer ?? ('0x0000000000000000000000000000000000000000' as Address),
-              '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex,
-              c.maxTotalCost,
-              reserveBps,
-            ],
-            value: c.value,
-            ...(await gasFor(c.data, c.value)),
-          })
-          broadcastChunks.push(c.chunk)
-          setState((s) => ({
-            ...s,
-            status: 'confirming',
-            hash,
-            progress: { done: i + 1, total: chunkCalls.length },
-          }))
-        } catch (e) {
-          // Mid-stream cancel handling: re-decode the error, then
-          // rewrite the friendly message to reflect partial progress
-          // when chunks 0..i-1 already broadcast. The vanilla "You
-          // rejected the transaction in your wallet" message hides
-          // the fact that some chunks ARE going to land — users were
-          // refreshing into a half-painted canvas with no warning.
-          const decoded = decodeCanvasError(e)
-          const isUserCancel =
-            decoded.friendly === 'You rejected the transaction in your wallet.'
-          const done = broadcastChunks.length
-          const total = chunkCalls.length
-          let friendly = decoded.friendly
-          if (isUserCancel && done > 0) {
-            friendly =
-              `You cancelled at chunk ${done + 1} of ${total}. ` +
-              `Chunks 1–${done} are already broadcast and will likely land — ` +
-              `the canvas may show a partial paint. Retry to finish the remaining ${total - done}.`
-          } else if (!isUserCancel && done > 0) {
-            friendly =
-              `${decoded.friendly} ` +
-              `Chunks 1–${done} of ${total} were already broadcast.`
-          }
-          setState({
-            status: 'error',
-            progress: { done, total },
-            hash: null,
-            decodedError: { ...decoded, friendly },
-          })
-          // The chunks that DID broadcast still mutate the canvas; tile
-          // caches need invalidation for those rects so the UI stops
-          // showing stale "no paint here" state once the txs mine. Build
-          // a union rect from the broadcast chunks and let the success-
-          // effect's invalidator handle it via lastSubmittedRect.
-          if (broadcastChunks.length > 0) {
-            const minX = Math.min(...broadcastChunks.map((c) => c.x))
-            const minY = Math.min(...broadcastChunks.map((c) => c.y))
-            const maxX = Math.max(...broadcastChunks.map((c) => c.x + c.w))
-            const maxY = Math.max(...broadcastChunks.map((c) => c.y + c.h))
-            lastSubmittedRect.current = {
-              x: minX,
-              y: minY,
-              w: maxX - minX,
-              h: maxY - minY,
-            }
-            // Don't flip status to success — that's a lie. Just kick the
-            // refetch directly so painted-regions / tiles catch up when
-            // the broadcast txs mine.
-            queryClient.invalidateQueries({ queryKey: ['painted-regions'] })
-            queryClient.invalidateQueries({ queryKey: ['leaderboard-pixels'] })
-          }
+      async function paint() {
+        // Hard pre-send guards. Both `writeContractAsync` and
+        // `sendCallsAsync` below also pin the chain, but the wallet's REAL
+        // chain (useAccount().chainId) can sit on a network wagmi never
+        // configured; abort with a clear error instead of letting any
+        // wallet-side fallback broadcast on the wrong chain.
+        if (!canvasAddr || chainId === undefined || !publicClient) {
+          fail('tagwall has no canvas deployment on this chain. Switch chains to paint.', `no canvas address for chain ${chainId}`)
           return
         }
+        if (walletChainId !== chainId) {
+          fail(
+            `Your wallet is on chain ${walletChainId ?? 'unknown'} but this canvas is on chain ${chainId}. ` +
+              'Switch your wallet to the matching chain and re-quote.',
+            `wallet chain ${walletChainId} != viewer chain ${chainId}`,
+          )
+          return
+        }
+        setState({ ...IDLE, status: 'pending' })
+
+        // Leave out what's already on the wall: when asked to, and always when
+        // the last paint only partly went through. The contract skips
+        // transparent pixels and charges nothing for them.
+        const before = partial.current?.chainId === chainId ? partial.current : null
+        let workingDraft = args.draft
+        let skipped = 0
+        if (args.skipUnchanged || before) {
+          const recent = before && Date.now() - before.at < RECENT_MS ? before.pixels : new Map<string, number>()
+          try {
+            const masked = await maskUnchangedPixels(publicClient, args.draft, canvasAddr, recent)
+            workingDraft = { ...args.draft, colors: masked.colors }
+            skipped = masked.skipped
+          } catch (e) {
+            fail(
+              "Couldn't check which pixels are already on the wall, so nothing was sent. Try again in a moment.",
+              String(e),
+            )
+            return
+          }
+        }
+
+        const chunks = chunkDraft(workingDraft, args.maxPixelsPerTx)
+        if (chunks.length === 0) {
+          // Every pixel is transparent, or already on the wall in the right
+          // colour. The contract would revert EmptyStamp, so say so instead of
+          // opening the wallet.
+          fail(
+            skipped > 0
+              ? 'Every pixel of this tag is already on the wall. Nothing left to pay for.'
+              : 'There are no visible pixels to paint.',
+            'no opaque pixels after chunking',
+          )
+          return
+        }
+        const reserveBps = args.reserveMultiplierBps ?? BPS
+
+        // Proportional allocation of max cost + msg.value per chunk, weighted by
+        // each chunk's LIVE on-chain quote rather than its pixel count. Pixel-
+        // count weighting under-funds bands that cover pricier (recently-painted)
+        // pixels and reverts PriceAboveMax even when the aggregate is sufficient;
+        // see chunkCostWeights for the full rationale. We split against the
+        // CONSTANT total weight (not a running remainder) so the per-chunk shares
+        // sum to the caller-supplied total within floor rounding; the last chunk
+        // gets whatever's left to absorb the few-wei rounding residue.
+        // wagmi bundles its own copy of viem, so its PublicClient is nominally a
+        // distinct type from the top-level viem one chunkCostWeights is typed
+        // against (identical shape, different module identity). Cast across that
+        // boundary; the runtime object is the same multicall-capable client.
+        const quoteClient = publicClient as unknown as NonNullable<Parameters<typeof chunkCostWeights>[0]>
+        let weights: bigint[]
+        let { value, maxTotalCost } = args
+        if (skipped > 0) {
+          // The caller's total is for the whole tag. Spread over what's left of
+          // it, it would lift every cap far above the real price.
+          const quotes = await chunkQuotes(quoteClient, chunks, canvasAddr)
+          if (!quotes) {
+            fail("Couldn't get a price for the rest of this tag, so nothing was sent. Try again in a moment.", 'quote read failed')
+            return
+          }
+          weights = quotes
+          const cost = (quotes.reduce((sum, q) => sum + q, 0n) * reserveBps) / BPS
+          const cap = (cost * (BPS + SLIPPAGE_BPS)) / BPS
+          if (cap < maxTotalCost) value = maxTotalCost = cap
+        } else {
+          weights = await chunkCostWeights(quoteClient, chunks, canvasAddr)
+        }
+        const funding = allocateChunkFunding({ chunks, weights, value, maxTotalCost })
+
+        const chunkCalls = chunks.map((chunk, i) => {
+          const { value: chunkValue, maxTotalCost: chunkMax } = funding[i]
+
+          const data = encodeFunctionData({
+            abi: canvasAbi,
+            functionName: 'paint',
+            args: [
+              chunk.x,
+              chunk.y,
+              chunk.w,
+              chunk.h,
+              chunk.colors as readonly number[],
+              args.link,
+              args.referrer ?? ('0x0000000000000000000000000000000000000000' as Address),
+              '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex,
+              chunkMax,
+              reserveBps,
+            ],
+          })
+
+          return {
+            chunk,
+            data,
+            value: chunkValue,
+            maxTotalCost: chunkMax,
+          }
+        })
+
+        const total = chunkCalls.length
+        show({ progress: { done: 0, total } })
+
+        const slow = () =>
+          show({
+            note:
+              'Still waiting for the network. Your payment may yet go through, so there is nothing to do here. ' +
+              'If your wallet shows it as failed or dropped, reload this page before trying again.',
+          })
+
+        /** Record and report what became of the parts that were sent. */
+        const finish = (sent: PaintChunk[], results: Settled[], stopped: DecodedCanvasError | null) => {
+          const painted = sent.filter((_, i) => results[i].painted)
+          if (painted.length > 0) refreshWall(args.draft)
+          if (painted.length === total) {
+            if (onScreen()) partial.current = null
+            show({ status: 'success', note: null, hash: results.at(-1)?.hash ?? null })
+            return
+          }
+          if (painted.length > 0 || before) {
+            const pixels = new Map(before?.pixels)
+            for (const c of painted) {
+              c.colors.forEach((color, i) => {
+                if (!isTransparent(color)) pixels.set(`${c.x + (i % c.w)},${c.y + Math.floor(i / c.w)}`, color & 0x00ffffff)
+              })
+            }
+            partial.current = { chainId, at: Date.now(), pixels }
+          }
+          if (stopped && sent.length === 0) {
+            show({ status: 'error', progress: null, hash: null, note: null, decodedError: stopped })
+          } else if (total === 1) {
+            fail('The transaction did not go through, so you paid only its network fee. The price may have changed: check it and try again.', 'reverted, cancelled or replaced')
+          } else {
+            fail(
+              (painted.length > 0
+                ? `${painted.length} of ${total} parts of this tag are on the wall. `
+                : 'This tag did not go through in full. ') +
+                'Try again to finish it: the wall is checked first, and you pay only for what is missing.',
+              stopped?.raw ?? 'some parts reverted, or were cancelled or replaced',
+              { done: painted.length, total },
+            )
+          }
+        }
+
+        // Some chains (Arbitrum Orbit, e.g. Robinhood 4663) report a 2^50
+        // block gas limit that injected wallets fall back to when they can't
+        // self-estimate, so the wallet shows a nonsensical multi-thousand-ETH
+        // fee and "network fee unavailable". Pre-estimate via the RPC and hand
+        // the wallet an explicit limit so it shows the true fee. Best-effort:
+        // on estimate failure, return no override and let the wallet estimate
+        // (the working default on every other chain). The +50% headroom
+        // absorbs Arbitrum L1-fee variance between estimate and inclusion;
+        // unused gas is refunded, so over-estimating only affects the max.
+        const gasFor = async (
+          data: Hex,
+          txValue: bigint,
+        ): Promise<{
+          gas?: bigint
+          maxFeePerGas?: bigint
+          maxPriorityFeePerGas?: bigint
+        }> => {
+          if (!chainNeedsExplicitGas(chainId) || !publicClient || !address || !canvasAddr) {
+            return {}
+          }
+          try {
+            const [est, gasPrice] = await Promise.all([
+              publicClient.estimateGas({
+                account: address,
+                to: canvasAddr,
+                data,
+                value: txValue,
+              }),
+              publicClient.getGasPrice(),
+            ])
+            // Pin the fee fields too, not just the gas limit. Arbitrum Orbit
+            // has no priority fee (eth_maxPriorityFeePerGas = 0), and the
+            // wallet's own attempt to fetch fee data for this unrecognised
+            // chain fails, which is what leaves "network fee unavailable".
+            // Supplying maxFeePerGas + maxPriorityFeePerGas gives the wallet
+            // everything it needs to render the real fee. maxFee at 2x the
+            // current price is headroom against base-fee movement; Arbitrum
+            // charges the base fee and refunds the rest, so it's not extra cost.
+            return {
+              gas: (est * 3n) / 2n,
+              maxFeePerGas: gasPrice * 2n,
+              maxPriorityFeePerGas: 0n,
+            }
+          } catch {
+            return {}
+          }
+        }
+
+        // Several parts in one signature, where chain and wallet support it.
+        if (total > 1 && canAtomicBatch) {
+          let id: string
+          try {
+            id = (
+              await sendCallsAsync({
+                chainId,
+                calls: chunkCalls.map((c) => ({ to: canvasAddr, data: c.data, value: c.value })),
+              })
+            ).id
+          } catch (e) {
+            finish([], [], decodeCanvasError(e))
+            return
+          }
+          show({ status: 'confirming', progress: { done: total, total } })
+          const result = await settleCalls((timeout) => waitForCallsStatus(config, { id, timeout }), slow)
+          // Some wallets report a batch as failed when part of it did land.
+          if (!result.painted && !partial.current) partial.current = { chainId, at: Date.now(), pixels: new Map() }
+          finish(chunks, chunks.map(() => result), null)
+          return
+        }
+
+        // One signature per part. Nothing counts as painted before its receipt,
+        // and a refused prompt still leaves the earlier parts to wait for.
+        const sent: PaintChunk[] = []
+        const hashes: Hex[] = []
+        let stopped: DecodedCanvasError | null = null
+        for (const c of chunkCalls) {
+          if (!onScreen()) break
+          show({ status: 'pending', progress: { done: sent.length, total } })
+          try {
+            const hash = await writeContractAsync({
+              address: canvasAddr,
+              abi: canvasAbi,
+              chainId,
+              functionName: 'paint',
+              args: [
+                c.chunk.x,
+                c.chunk.y,
+                c.chunk.w,
+                c.chunk.h,
+                c.chunk.colors as readonly number[],
+                args.link,
+                args.referrer ?? ('0x0000000000000000000000000000000000000000' as Address),
+                '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex,
+                c.maxTotalCost,
+                reserveBps,
+              ],
+              value: c.value,
+              ...(await gasFor(c.data, c.value)),
+            })
+            sent.push(c.chunk)
+            hashes.push(hash)
+          } catch (e) {
+            stopped = decodeCanvasError(e)
+            break
+          }
+        }
+        if (hashes.length > 0) {
+          show({
+            status: 'confirming',
+            hash: hashes[hashes.length - 1],
+            progress: { done: sent.length, total },
+            note:
+              total === 1
+                ? null
+                : stopped
+                  ? `Stopped at part ${sent.length + 1} of ${total}. Waiting for the ${sent.length} already sent…`
+                  : `All ${total} parts sent. Waiting for them to be confirmed…`,
+          })
+        }
+        const receipts = publicClient as unknown as ReceiptClient
+        finish(sent, await Promise.all(hashes.map((h) => settleTransaction(receipts, h, slow))), stopped)
       }
-      setState((s) => ({ ...s, status: 'success' }))
     },
-    [address, walletChainId, chainId, canvasAddr, canAtomicBatch, publicClient, queryClient, writeContractAsync, sendCallsAsync, resetWrite, resetSendCalls],
+    [address, walletChainId, chainId, canvasAddr, canAtomicBatch, publicClient, config, refreshWall, writeContractAsync, sendCallsAsync],
   )
 
+  /** Forget the paint on screen, for another draft. One that was already sent
+   *  still goes through. */
   const reset = useCallback(() => {
-    resetWrite()
-    resetSendCalls()
-    setState({ status: 'idle', progress: null, hash: null, decodedError: null })
-  }, [resetWrite, resetSendCalls])
+    run.current++
+    busy.current = false
+    setState(IDLE)
+  }, [])
 
   return {
     submit,
@@ -716,6 +562,8 @@ export function usePaintSubmitBatch() {
     progress: state.progress,
     hash: state.hash,
     decodedError: state.decodedError,
+    /** What to tell the visitor while a sent paint is being waited for. */
+    note: state.note,
     canAtomicBatch,
     reset,
   }

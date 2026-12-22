@@ -113,6 +113,81 @@ describe('snapshot colours', () => {
   })
 })
 
+describe('snapshot upkeep', () => {
+  const straight = { to: CANVAS, input: paintInput(5, 6, 3, 3, new Array(9).fill(RED)) }
+  const run = async () => {
+    await worker.scheduled({}, env, ctx)
+    await Promise.all(waits.splice(0))
+  }
+  const start = (id: string, state: object = {}) =>
+    kv.set(`snapshot:${id}`, JSON.stringify({ regions: [], cursor: HEAD - 500, snapshotBlock: HEAD - 501, head: HEAD - 500, complete: true, ...state }))
+  const pulse = () => JSON.parse(kv.get('snapshot:369')!)
+
+  it('leaves colours to the chain when one paint ran inside another', async () => {
+    start('369')
+    answers.eth_getLogs = [paintedLog(5, 6, 3, 3, 9), { ...paintedLog(5, 6, 3, 3, 9), logIndex: '0x1' }]
+    answers.eth_getTransactionByHash = straight
+    await run()
+    expect(pulse().regions).toHaveLength(2)
+    for (const r of pulse().regions) expect(r).toMatchObject({ pixels: null, pixelsUnavailable: true })
+  })
+  it("keeps one chain's failure from stopping the others", async () => {
+    start('1')
+    start('369')
+    answers.eth_getLogs = [paintedLog(5, 6, 3, 3, 9)]
+    answers.eth_getTransactionByHash = straight
+    const put = vi.spyOn(env.SNAPSHOTS, 'put').mockImplementation(async (k, v) => {
+      if (k === 'snapshot:1' || k === 'snapshot:56') throw new Error('value too large')
+      kv.set(k, v)
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await run()
+    expect(log).toHaveBeenCalled()
+    expect(pulse().regions).toHaveLength(1)
+    put.mockRestore()
+    log.mockRestore()
+  })
+  it('drops a paint the chain took back, once its count agrees', async () => {
+    start('369')
+    answers.eth_getLogs = [paintedLog(5, 6, 3, 3, 9)]
+    answers.eth_getTransactionByHash = straight
+    await run()
+    expect(pulse().regions).toHaveLength(1)
+    // A node that merely leaves it out changes nothing.
+    answers.eth_getLogs = []
+    answers.eth_call = '0x1'
+    await run()
+    expect(pulse().regions).toHaveLength(1)
+    answers.eth_call = '0x0'
+    await run()
+    expect(pulse().regions).toHaveLength(0)
+  })
+  it('goes back over recent blocks from where it got to, and stops short of the head', async () => {
+    kv.clear()
+    // 3,000 blocks behind, as Robinhood is every run.
+    start('369', { cursor: HEAD - 3000, snapshotBlock: HEAD - 3001 })
+    await run()
+    const scan = sent.map((b) => JSON.parse(b) as Rpc).find((b) => b.method === 'eth_getLogs')!.params[0] as { fromBlock: string; toBlock: string }
+    expect([Number(scan.fromBlock), Number(scan.toBlock)]).toEqual([HEAD - 3001 - 512, HEAD - 6])
+    expect(pulse()).toMatchObject({ complete: true, snapshotBlock: HEAD - 6 })
+  })
+  it('keeps nearly empty stamps from filling the snapshot', async () => {
+    const other = (i: number) => ({ x: 0, y: 0, w: 1, h: 1, pixelsPainted: 1, blockNumber: HEAD - 9000, blockTimestamp: 1, logIndex: i, txHash: '0x' + pad(i) })
+    start('369', { regions: [{ ...other(1), pixels: 'A'.repeat(3 * 1024 * 1024) }] })
+    answers.eth_getLogs = [paintedLog(5, 6, 30, 30, 1)]
+    answers.eth_getTransactionByHash = { to: CANVAS, input: paintInput(5, 6, 30, 30, [RED, ...new Array(899).fill(T)]) }
+    await run()
+    expect(pulse().regions[1]).toMatchObject({ pixels: null, pixelsUnavailable: true })
+    // A normal one still gets its colours.
+    kv.delete('snapshot:369')
+    start('369', { regions: [{ ...other(1), pixels: 'A'.repeat(3 * 1024 * 1024) }] })
+    answers.eth_getLogs = [paintedLog(5, 6, 3, 3, 9)]
+    answers.eth_getTransactionByHash = straight
+    await run()
+    expect(pulse().regions[1].pixels).toBeTypeOf('string')
+  })
+})
+
 describe('/api/rpc', () => {
   const post = async (body: string, headers: Record<string, string> = { 'content-type': 'application/json' }) => {
     const res: Response = await worker.fetch(new Request('https://tagwall.io/api/rpc/369', { method: 'POST', body, headers }), env, ctx)
@@ -137,6 +212,16 @@ describe('/api/rpc', () => {
     expect((await post(logs(filter))).headers.get('x-tagwall-cache')).toBe('HIT')
     expect((await post(logs({ ...filter, address: OTHER }))).headers.get('x-tagwall-cache')).toBe('BYPASS')
     expect((await post(logs({ ...filter, toBlock: hex(HEAD) }))).headers.get('x-tagwall-cache')).toBe('BYPASS')
+  })
+  it('takes no state overrides, and keeps no reply that is not a list of logs', async () => {
+    for (const method of ['eth_call', 'eth_estimateGas']) {
+      const res = await post(JSON.stringify({ id: 1, method, params: [{}, 'latest', {}] }))
+      expect((await res.json()).error.code).toBe(-32602)
+    }
+    answers.eth_getLogs = 'nonsense'
+    await post(logs({ ...filter, fromBlock: hex(HEAD - 4500) }))
+    answers.eth_getLogs = []
+    expect((await post(logs({ ...filter, fromBlock: hex(HEAD - 4500) }))).headers.get('x-tagwall-cache')).toBe('MISS')
   })
   it('is for this site only, and caps the body', async () => {
     const ok = await post('{"id":1,"method":"eth_chainId","params":[]}')
@@ -293,11 +378,11 @@ describe('shared drawing limits', () => {
   }
   const newStore = () => new Map<string, unknown>([['room', { chain: '369', px: '', active: 0, day: 0, msgs: 0 }]])
   const as = (who: string) => ({ deserializeAttachment: () => ({ who }) })
-  const send = (r: { allow: (ws: object, id: string) => boolean }, who: string, n: number) => {
+  const send = (r: { allow: (ws: object, id: string) => string }, who: string, n: number) => {
     let ok = 0
     for (let i = 0; i < n; i++) {
       vi.advanceTimersByTime(200)
-      if (r.allow(as(who), who)) ok++
+      if (r.allow(as(who), who) === 'ok') ok++
     }
     return ok
   }
@@ -307,8 +392,13 @@ describe('shared drawing limits', () => {
   it("doesn't count refused messages toward the room's day", async () => {
     const r = await wake(newStore())
     let ok = 0
-    for (let i = 0; i < 10_000; i++) if (r.allow(as('a'), 'me')) ok++
+    const verdicts = Array.from({ length: 1000 }, () => r.allow(as('a'), 'me'))
+    for (const v of verdicts) if (v === 'ok') ok++
     expect([ok, r.room.msgs]).toEqual([30, 30])
+    expect([verdicts[30], verdicts[229], verdicts[230]]).toEqual(['slow', 'slow', 'flood'])
+    // Slipping one through now and then doesn't start it over.
+    vi.advanceTimersByTime(200)
+    expect([r.allow(as('a'), 'me'), r.allow(as('a'), 'me')]).toEqual(['ok', 'flood'])
   })
   it('leaves part of the day for others, also after the room has slept', async () => {
     const store = newStore()
@@ -332,5 +422,26 @@ describe('shared drawing limits', () => {
     expect(await (await wake(store)).addressKey('203.0.113.9')).toBe(key)
     expect(JSON.stringify([...store])).not.toContain('203.0.113.9')
     expect(await (await wake(newStore())).addressKey('203.0.113.9')).not.toBe(key)
+  })
+})
+
+describe('starting shared drawings', () => {
+  it('gives one address, or one IPv6 network, a share of the day', async () => {
+    vi.useFakeTimers({ now: 1_900_000_000_000 })
+    const roomEnv = { ...env, DRAFTS: db, ROOMS: { idFromName: (n: string) => n, get: () => ({ fetch: async () => new Response('ok', { status: 201 }) }) } }
+    const start = async (ip: string): Promise<number> => {
+      vi.advanceTimersByTime(200_000) // slow enough for the hourly limit
+      const body = JSON.stringify({ chain: '369', x: 1, y: 1, w: 1, h: 1, px: Buffer.from([0, 1, 2, 3]).toString('base64') })
+      const res: Response = await worker.fetch(
+        new Request('https://tagwall.io/api/room', { method: 'POST', body, headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip } }), roomEnv, ctx)
+      return res.status
+    }
+    const got = []
+    for (let i = 0; i < 45; i++) got.push(await start(`2001:db8:0:12::${i.toString(16)}`))
+    expect(got.filter((s) => s === 201)).toHaveLength(40)
+    expect(got.at(-1)).toBe(429)
+    expect(await start('2001:db8:0:13::1')).toBe(201)
+    expect(JSON.stringify(db.exec('SELECT * FROM room_makers'))).not.toContain('2001')
+    vi.useRealTimers()
   })
 })

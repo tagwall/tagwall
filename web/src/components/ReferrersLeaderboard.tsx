@@ -58,6 +58,7 @@ export function ReferrersLeaderboard() {
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const payload = (await res.json()) as LeaderboardPayload
+        if (!Array.isArray(payload?.referrers)) throw new Error('unexpected data')
         if (!cancelled) setData(payload)
       })
       .catch((err: unknown) => {

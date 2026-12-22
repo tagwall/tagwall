@@ -12,6 +12,15 @@ import { isTransparent, opaqueRuns, type PaintChunk } from './chunkDraft'
  * The hook is a thin orchestration layer over these two.
  */
 
+/**
+ * How far above its quote a paint may end up costing, in basis points. Below
+ * the 10% that painting over a fresh paint adds, on purpose: if the same
+ * paint is ever sent twice, the second one is over its cap and reverts
+ * instead of charging again. The price of that is a revert, too, when a
+ * stranger has just painted the whole of the same area.
+ */
+export const SLIPPAGE_BPS = 900n
+
 /** Per-chunk msg.value + maxTotalCost allocation, in native wei. */
 export interface ChunkFunding {
   value: bigint
@@ -49,6 +58,18 @@ export async function chunkCostWeights(
   // for. Equal to `pixels` for a fully opaque chunk.
   const fallback = chunks.map((c) => BigInt(opaqueCount(c.colors)))
   if (!publicClient || chunks.length <= 1) return fallback
+  return (await chunkQuotes(publicClient, chunks, canvasAddr)) ?? fallback
+}
+
+/**
+ * What each chunk costs right now, in wei, or null if that can't be read in
+ * full.
+ */
+export async function chunkQuotes(
+  publicClient: PublicClient,
+  chunks: PaintChunk[],
+  canvasAddr: Address,
+): Promise<bigint[] | null> {
   try {
     // A chunk with transparent pixels is priced run by run (only what the
     // contract charges); a fully opaque one by its whole rectangle. A
@@ -59,7 +80,7 @@ export async function chunkCostWeights(
       if (opaqueCount(c.colors) === c.pixels) rects.push({ chunk: i, x: c.x, y: c.y, w: c.w, h: c.h })
       else for (const r of opaqueRuns(c)) rects.push({ chunk: i, x: r.x, y: r.y, w: r.w, h: 1 })
     })
-    if (rects.length > MAX_QUOTE_RECTS) return fallback
+    if (rects.length > MAX_QUOTE_RECTS) return null
     const results = (await publicClient.multicall({
       contracts: rects.map((r) => ({
         address: canvasAddr,
@@ -74,16 +95,16 @@ export async function chunkCostWeights(
     // wei) with pixel-count weights (~1e3), collapsing the count-weighted
     // chunks to a near-zero share. If any quote failed, use the uniform
     // pixel-count fallback for every chunk.
-    if (!results.every((r) => r && r.status === 'success')) return fallback
+    if (!results.every((r) => r && r.status === 'success')) return null
     const weights = chunks.map(() => 0n)
     results.forEach((r, i) => {
       weights[rects[i].chunk] += (r.result as readonly [bigint, number])[0]
     })
     // quote() returns >= startingPrice * pixels (always > 0) for a valid
     // rect; the guard is pure defense against an unexpected 0.
-    return weights.map((w, i) => (w > 0n ? w : fallback[i]))
+    return weights.every((w) => w > 0n) ? weights : null
   } catch {
-    return fallback
+    return null
   }
 }
 

@@ -4,6 +4,7 @@ import { getAddress } from 'viem'
 import { useReadContracts } from 'wagmi'
 
 import { OFAC_ORACLE_ABI, ofacOracleFor } from '../lib/ofacOracles'
+import type { ChainId } from '../lib/viewerChain'
 import { useViewerChainId } from '../lib/viewerChain'
 
 /**
@@ -54,6 +55,8 @@ export function useOfacSanctioned(addresses: readonly Address[]): Set<Address> {
   const { data } = useReadContracts({
     contracts: enabled
       ? unique.map((addr) => ({
+          // Without it, wagmi asks its default chain when no wallet is connected.
+          chainId: chainId as ChainId | undefined,
           address: oracle!,
           abi: OFAC_ORACLE_ABI,
           functionName: 'isSanctioned',

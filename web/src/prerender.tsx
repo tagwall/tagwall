@@ -6,6 +6,8 @@ import { ReplayIntro } from './components/ReplayIntro'
 import { HOME_CHAINS } from './lib/homeChains'
 import ArticlesPage from './pages/ArticlesPage'
 import { ARTICLES } from './lib/articles'
+import { GUIDES } from './lib/guides'
+import GuidePage from './pages/GuidePage'
 
 /**
  * Build-time entry for the static article pages (scripts/prerender.mjs).
@@ -25,6 +27,8 @@ export interface PrerenderPage {
   image: string
   /** og:type; defaults to "article". */
   ogType?: string
+  /** schema.org block for this page, as JSON text. */
+  jsonLd?: string
   html: string
 }
 
@@ -68,6 +72,18 @@ export function pages(): PrerenderPage[] {
       description: a.subtitle,
       image: a.cover,
       html: render(`/articles/${a.slug}`),
+    })),
+    ...GUIDES.map((g) => ({
+      path: `/${g.slug}`,
+      title: g.title,
+      description: g.description,
+      image: g.image,
+      jsonLd: g.jsonLd,
+      html: renderToString(
+        <MemoryRouter>
+          <GuidePage guide={g} />
+        </MemoryRouter>,
+      ),
     })),
   ]
 }

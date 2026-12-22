@@ -498,7 +498,8 @@ function CanvasView({
   // Success toast: shown briefly after a paint lands, auto-dismisses.
   // Holds the last successful tx hash so the toast keeps its content
   // even after usePaintSubmit's state rolls forward.
-  const [successToast, setSuccessToast] = useState<`0x${string}` | null>(null)
+  const [successToast, setSuccessToast] = useState<string | null>(null)
+  const submittedDraftRef = useRef<typeof paint.draft>(null)
 
   // Dismissing the success toast (manual × or the 6s auto-timeout) also
   // re-scans painted regions. By the time the toast clears the RPC has
@@ -527,10 +528,12 @@ function CanvasView({
   // the overlay preview + resize handles) + auto-refresh the canvas so the
   // new tag reveals itself without the user touching the refresh button.
   useEffect(() => {
-    if (submit.status !== 'success' || !submit.hash) return
-    setSuccessToast(submit.hash)
+    if (submit.status !== 'success') return
+    // A one-signature batch may come without a transaction hash.
+    setSuccessToast(submit.hash ?? 'painted')
     if (roomStartedRef.current) setJustPainted(roomPaidRef.current)
-    else paint.clear()
+    // Unless it was changed or swapped for another while the paint confirmed.
+    else if (paint.draft === submittedDraftRef.current) paint.clear()
     submit.reset()
     void burstRefresh()
     const timer = setTimeout(dismissSuccessToast, 6000)
@@ -1281,8 +1284,10 @@ function CanvasView({
             submitStatus={submit.status}
             submitError={submit.decodedError?.friendly ?? null}
             txHash={submit.hash ?? undefined}
+            submitNote={submit.note}
             onSubmit={async ({ link, referrer, maxTotalCost, value, reserveMultiplierBps, skipUnchanged }) => {
               if (!draft) return
+              submittedDraftRef.current = paint.draft
               if (roomInfo) {
                 const paid = new Map<number, number>()
                 const d = roomInfo.draft
@@ -1675,7 +1680,9 @@ function CanvasView({
       {successToast && (
         <div className="paint-toast" role="status">
           <span>Tag painted.</span>
-          <code>{successToast.slice(0, 10)}…{successToast.slice(-6)}</code>
+          {successToast.startsWith('0x') && (
+            <code>{successToast.slice(0, 10)}…{successToast.slice(-6)}</code>
+          )}
           <button
             onClick={dismissSuccessToast}
             aria-label="Dismiss"

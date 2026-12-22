@@ -2,7 +2,7 @@
  * Outbound-URL safety check via Cloudflare Security DNS-over-HTTPS.
  *
  * Cloudflare's `1.1.1.2` resolver (and its DoH endpoint at
- * `https://security.cloudflare-dns.com/dns-query`) returns NXDOMAIN for
+ * `https://security.cloudflare-dns.com/dns-query`) answers 0.0.0.0 for
  * hostnames on Cloudflare's malware/phishing block lists. This is a free,
  * public, no-API-key endpoint with CORS enabled — exactly the constraint
  * a self-hostable mirror needs. Compare to Google Safe Browsing (free
@@ -25,9 +25,9 @@ export type UrlSafety = 'safe' | 'blocked' | 'unknown'
  * Resolve a hostname via Cloudflare's security DoH endpoint.
  *
  * Returns 'safe' if Cloudflare resolves the hostname to at least one A
- * record. Returns 'blocked' if Cloudflare answers NXDOMAIN, REFUSED, or
- * any non-NOERROR status (which is how the security tier signals a
- * malware/phishing match). Returns 'unknown' for network errors or
+ * record. Returns 'blocked' if Cloudflare answers 0.0.0.0 (how the
+ * security tier signals a malware/phishing match), NXDOMAIN, REFUSED, or
+ * any other non-NOERROR status. Returns 'unknown' for network errors or
  * unexpected responses — callers fail-open on 'unknown' to avoid
  * punishing users for our outage.
  *
@@ -47,7 +47,9 @@ export async function checkHostnameSafety(hostname: string, signal?: AbortSignal
       signal,
     })
     if (!r.ok) return 'unknown'
-    const j = (await r.json()) as { Status?: number; Answer?: unknown[] }
+    const j = (await r.json()) as { Status?: number; Answer?: { data?: string }[] }
+    // A site on the malware list resolves, to an address that leads nowhere.
+    if (Array.isArray(j.Answer) && j.Answer.some((a) => a.data === '0.0.0.0')) return 'blocked'
     if (j.Status === 0 && Array.isArray(j.Answer) && j.Answer.length > 0) return 'safe'
     // 3 = NXDOMAIN; 5 = REFUSED. Either way, Cloudflare won't resolve it.
     return 'blocked'

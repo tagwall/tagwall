@@ -238,8 +238,8 @@ NEW_PAINTS_FILE = HERE / "new_paints.json"
 NOTIFIED_TXS_KEY = "notifiedTxs"
 NOTIFIED_TXS_CAP = 1000
 # Cap alerts emitted per run so a state reset (full re-backfill) can't
-# unleash a flood of pings; the overflow is left unmarked and drains over
-# the next runs.
+# unleash a flood of pings; the overflow gets one alert with how many there
+# were.
 MAX_ALERTS_PER_RUN = int(os.environ.get("PAINT_ALERT_MAX_PER_RUN", "12"))
 # Floor for what counts as a paint worth pinging about; 1 = every paint.
 ALERT_MIN_PIXELS = int(os.environ.get("PAINT_ALERT_MIN_PIXELS", "1"))
@@ -437,7 +437,10 @@ def sanitize_err(err) -> str:
     scheme + host. requests exceptions embed the full request URL, which
     can contain an RPC API key; route every error print through this.
     """
-    return f"{type(err).__name__}: {_URL_RE.sub(_redact_url, str(err))}"
+    text = _URL_RE.sub(_redact_url, str(err))
+    # A failed connection reads "... with url: /v2/<key>", without the host.
+    text = re.sub(r"(\burl: )(?!https?://)[^\s)]+", r"\1[redacted]", text)
+    return f"{type(err).__name__}: {text}"
 
 
 def get_logs_with_retry(
@@ -561,10 +564,10 @@ def format_paint_alert(args: dict, chain: dict, tx_hash_hex: str, link: str = ""
     }
 
 
-def write_new_paints(paint_alerts: list[dict], now_iso: str) -> None:
+def write_new_paints(paint_alerts: list[dict], unlisted: dict[str, int], now_iso: str) -> None:
     """Transient file consumed by the notify step in the same run. Always
     written (even empty) so the step has a defined input. Never committed."""
-    _write_json_atomic(NEW_PAINTS_FILE, {"generatedAt": now_iso, "paints": paint_alerts})
+    _write_json_atomic(NEW_PAINTS_FILE, {"generatedAt": now_iso, "paints": paint_alerts, "unlisted": unlisted})
 
 
 def shorten_address(addr: str) -> str:
@@ -848,14 +851,15 @@ def format_treasury_failed_entry(chain: dict, tx_hash_hex: str, amount_wei: int)
 
 def process_chain(
     chain: dict, state: dict[str, int], remaining_quota: int,
-    alert_remaining: int, now_iso: str,
+    alert_remaining: int, now_iso: str, unlisted: dict[str, int],
 ) -> tuple[list[str], list[dict], list[str], list[dict]]:
     """Return (markdown_entries, json_entries, urgent_entries, paint_alerts)
     for new paints (and TreasurySendFailed alerts) on this chain.
     Advances state[chain_id] to the next unscanned block. The md/json lists
     are aligned (same entry at same index) and cover only *notable* paints;
     paint_alerts covers *every* new paint (phone-ping feed), capped at
-    alert_remaining and deduped via state.
+    alert_remaining and deduped via state. The ones over the cap are counted
+    per chain in `unlisted`, so junk paints can't hide the one after them.
     """
     rpc = os.environ.get(chain["rpc_env"]) or chain["rpc_default"]
     if not rpc:
@@ -983,10 +987,12 @@ def process_chain(
             # Phone-ping feed: every paint (not just notable), capped per run
             # and deduped via state so a chunk re-scan never double-pings.
             if (args["pixelsPainted"] >= ALERT_MIN_PIXELS
-                    and len(paint_alerts) < alert_remaining
                     and not already_alerted(state, tx_hash_hex)):
-                link = resolve_link(view_contract, args.get("linkId", 0), chain["name"])
-                paint_alerts.append(format_paint_alert(args, chain, tx_hash_hex, link))
+                if len(paint_alerts) < alert_remaining:
+                    link = resolve_link(view_contract, args.get("linkId", 0), chain["name"])
+                    paint_alerts.append(format_paint_alert(args, chain, tx_hash_hex, link))
+                else:
+                    unlisted[chain["name"]] = unlisted.get(chain["name"], 0) + 1
                 remember_alerted(state, tx_hash_hex)
             if not is_notable(args):
                 continue
@@ -1751,13 +1757,14 @@ def main() -> int:
     json_entries: list[dict] = []
     urgent_entries: list[str] = []
     paint_alerts: list[dict] = []
+    unlisted: dict[str, int] = {}
     for chain in CHAINS:
         remaining = MAX_PER_RUN - len(md_entries)
         if remaining <= 0:
             print("global per-run cap exhausted; deferring remaining chains to next run")
             break
         chain_md, chain_json, chain_urgent, chain_alerts = process_chain(
-            chain, state, remaining, MAX_ALERTS_PER_RUN - len(paint_alerts), now_iso
+            chain, state, remaining, MAX_ALERTS_PER_RUN - len(paint_alerts), now_iso, unlisted
         )
         md_entries.extend(chain_md)
         json_entries.extend(chain_json)
@@ -1868,7 +1875,7 @@ def main() -> int:
         if summaries:
             write_summary(summaries, all_chains, founders_rollup, now_iso)
         write_leaderboard(leaderboard, now_iso)
-        write_new_paints(paint_alerts, now_iso)
+        write_new_paints(paint_alerts, unlisted, now_iso)
         save_state(state)
         save_founders_state(founders_state)
 

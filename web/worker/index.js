@@ -104,6 +104,9 @@ const RPC_METHOD_ALLOWLIST = new Set([
 /** Body cap. A full tile multicall is ~120 KB of aggregate3 calldata; 2 MB
  *  leaves generous headroom without letting the proxy be used as a pipe. */
 const MAX_RPC_BODY = 2 * 1024 * 1024
+/** Largest reply taken from an RPC. The biggest honest ones, a tile's worth of
+ *  pixelAt reads, are well under 5 MB. */
+const MAX_RPC_REPLY = 16 * 1024 * 1024
 
 /** Blocks behind head that we treat as reorg-safe. A getLogs window entirely
  *  below head - this can never change, so it is cached immutably at the edge.
@@ -257,6 +260,9 @@ async function handleRpc(request, chainId, ctx) {
   // key in the raw body would replace the one checked here.
   const id = typeof body.id === 'number' || (typeof body.id === 'string' && body.id.length <= 64) ? body.id : null
   const params = Array.isArray(body.params) ? body.params : []
+  // A third one would override contract code or state, which can make a node
+  // return as much as the caller likes.
+  if ((method === 'eth_call' || method === 'eth_estimateGas') && params.length > 2) return rpcError(id, -32602, 'Overrides not supported')
   const clean = JSON.stringify({ jsonrpc: '2.0', id: id ?? 1, method, params })
 
   const cacheKey = await immutableCacheKey(chainId, method, params, upstreams)
@@ -279,7 +285,7 @@ async function handleRpc(request, chainId, ctx) {
   })
   // Only cache successful, error-free payloads. A cached -32602 would pin an
   // upstream's policy error in front of every visitor for a day.
-  if (cacheKey && !text.includes('"error"')) {
+  if (cacheKey && Array.isArray(safeParse(text)?.result)) {
     ctx.waitUntil(caches.default.put(cacheKey, response.clone()))
   }
   return withCacheStatus(response, cacheKey ? 'MISS' : 'BYPASS')
@@ -334,7 +340,7 @@ async function immutableCacheKey(chainId, method, params, upstreams) {
   const toBlock = filter?.toBlock
   if (typeof toBlock !== 'string' || !toBlock.startsWith('0x')) return null
   const head = await currentHead(chainId, upstreams)
-  if (head === null || parseInt(toBlock, 16) > head - REORG_DEPTH) return null
+  if (head === null || parseInt(toBlock, 16) > head - Math.max(REORG_DEPTH, CANVAS_BY_CHAIN[chainId].lag * 2)) return null
   // Key on the semantic content, not the raw body, so differing whitespace or
   // JSON-RPC ids still hit the same entry.
   const canonical = JSON.stringify({ chainId, method, filter })
@@ -376,6 +382,11 @@ async function currentHead(chainId, upstreams) {
  * -32601 body. A proxy that only failed over on network errors would have
  * dutifully served those through.
  */
+/** The `result` of a JSON-RPC reply from poolFetch, or undefined. */
+async function rpcResult(res) {
+  return res ? safeParse(await res.text())?.result : undefined
+}
+
 async function poolFetch(upstreams, body, { timeoutMs = 25_000 } = {}) {
   const start = poolCursor++ % upstreams.length
   let lastOk = null
@@ -389,7 +400,9 @@ async function poolFetch(upstreams, body, { timeoutMs = 25_000 } = {}) {
         signal: AbortSignal.timeout(timeoutMs),
       })
       if (!res.ok) continue
-      const text = await res.text()
+      const text = await readCapped(res, MAX_RPC_REPLY)
+      // An error page can come with a 200, too.
+      if (text === null || !text.trimStart().startsWith('{')) continue
       if (text.includes('"error"')) {
         // Keep it as a last resort: an execution revert is a legitimate answer
         // and should be returned if no upstream does better.
@@ -877,14 +890,17 @@ const PAINTED_TOPIC = '0x5d25316e707ac9e251fa4433187862ac94eb0cae501474a1473bee6
  *  egress, so the Worker scans through daybreak, which caps at 2,000
  *  (ordofi, at 10,000, is gone). About 3,000 Robinhood blocks a cron period
  *  is two chunks, and the stampCount skip covers any backlog. Measured from
- *  a Worker on 2026-11-24. */
+ *  a Worker on 2026-11-24.
+ *
+ *  `lag` is about a minute of the chain's blocks, which the scan leaves for
+ *  the next pass (see advanceSnapshot). */
 const CANVAS_BY_CHAIN = {
-  '1': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 25161961, chunk: 9500 },
-  '56': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 100071283, chunk: 5000 },
-  '369': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 26606708, chunk: 9500 },
-  '8453': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 46399049, chunk: 1000 },
-  '999': { address: '0xbe682DB4c67F723Ad52a2f7Ba7Bc982C8BBDC5A4', deployBlock: 36585579, chunk: 1000 },
-  '4663': { address: '0x280f4b7AD154109B35B550D8caBfAc98Fa02Fa4C', deployBlock: 7648180, chunk: 1900 },
+  '1': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 25161961, chunk: 9500, lag: 5 },
+  '56': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 100071283, chunk: 5000, lag: 130 },
+  '369': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 26606708, chunk: 9500, lag: 6 },
+  '8453': { address: '0xd58D54ec0dBa952Efd56cE2a04DCDF1719676415', deployBlock: 46399049, chunk: 1000, lag: 30 },
+  '999': { address: '0xbe682DB4c67F723Ad52a2f7Ba7Bc982C8BBDC5A4', deployBlock: 36585579, chunk: 1000, lag: 60 },
+  '4663': { address: '0x280f4b7AD154109B35B550D8caBfAc98Fa02Fa4C', deployBlock: 7648180, chunk: 1900, lag: 600 },
 }
 
 /** stampCount() selector. The contract increments it exactly once per
@@ -967,12 +983,13 @@ function snapshotWorthWriting(prev, next, cfg) {
   // Clearing a recorded failure is material: otherwise /api/canvas/status
   // would keep reporting an error the chain has already recovered from.
   if (prev.lastError && !next.lastError) return true
-  if ((prev.regions?.length ?? 0) !== next.regions.length) return true
-  const pending = (list) => (list ?? []).filter((r) => !r.pixels && !r.pixelsUnavailable).length
-  if (pending(prev.regions) !== pending(next.regions)) return true
-  // A region gaining its block timestamp is observable (activity feed).
-  const noTs = (list) => (list ?? []).filter((r) => typeof r.blockTimestamp !== 'number').length
-  if (noTs(prev.regions) !== noTs(next.regions)) return true
+  // Anything about the regions a visitor could see: which ones there are, and
+  // whether each has its colours and its time.
+  const seen = (list) =>
+    (list ?? [])
+      .map((r) => [r.txHash, r.logIndex, !!r.pixels, !!r.pixelsUnavailable, typeof r.blockTimestamp === 'number'].join())
+      .join(' ')
+  if (seen(prev.regions) !== seen(next.regions)) return true
   if (next.snapshotBlock - (prev.snapshotBlock ?? 0) >= cfg.chunk) return true
   const writtenAt = Date.parse(prev.generatedAt ?? '')
   return !(Number.isFinite(writtenAt) && Date.now() - writtenAt < SNAPSHOT_HEARTBEAT_MS)
@@ -1086,7 +1103,7 @@ async function refreshSnapshots(env) {
   for (const [chainId, state] of states) {
     if (!state || !isNearHead(chainId, state)) continue
     if (budget <= 2) return
-    budget -= await advanceSnapshot(chainId, state, env, Math.min(budget, 8))
+    budget -= await advanceOrLog(chainId, state, env, Math.min(budget, 8))
   }
 
   // Phase 2: one real backfill, rotated so every chain gets its turn.
@@ -1098,7 +1115,17 @@ async function refreshSnapshots(env) {
   if (!pending.length || budget <= 2) return
   const turn = Math.floor(Date.now() / CRON_PERIOD_MS)
   const [chainId, state] = pending[turn % pending.length]
-  await advanceSnapshot(chainId, state, env, budget)
+  await advanceOrLog(chainId, state, env, budget)
+}
+
+/** One chain's trouble must not cost the chains after it their turn. */
+async function advanceOrLog(chainId, state, env, budget) {
+  try {
+    return await advanceSnapshot(chainId, state, env, budget)
+  } catch (err) {
+    console.error(`snapshot of chain ${chainId} failed`, err)
+    return budget
+  }
 }
 
 function safeParse(text) {
@@ -1151,15 +1178,14 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
   // must therefore stay as they were read.
   const regions = (state?.regions ?? []).map((r) => ({ ...r }))
   let cursor = state?.cursor ?? cfg.deployBlock
-  // Rewind a little each pass so a paint that landed near the previous run's
-  // head, and could still have been reorged out, is re-resolved.
-  //
-  // The rewind may only ever move the cursor BACKWARDS. Setting it to
-  // `head - REORG_DEPTH * 4` outright skipped blocks on a fast chain:
-  // Robinhood mints ~600 blocks a minute and the cron runs every two, so each
-  // pass jumped ~1,200 blocks forward while rewinding only 512, silently
-  // leaving ~700 unscanned. A paint landing in that gap would never appear.
-  cursor = Math.min(cursor, Math.max(cfg.deployBlock, head - REORG_DEPTH * 4))
+  // Stop short of the head: the node that answers eth_getLogs may be a little
+  // behind the one that named the head, and says "no paints" for blocks it
+  // hasn't seen. Browsers scan from snapshotBlock on, so they cover the rest.
+  const tip = head - cfg.lag
+  // And go back over the last stretch each pass, counted from where the scan
+  // got to and not from the head, which on a fast chain has moved on by more
+  // than the rewind. Backwards only, so nothing is ever skipped.
+  cursor = Math.max(cfg.deployBlock, Math.min(cursor, (state?.snapshotBlock ?? cursor) - REORG_DEPTH * 4))
   const seen = new Set(regions.map((r) => `${r.txHash}:${r.logIndex}`))
 
   let scannedTo = state?.snapshotBlock ?? cfg.deployBlock - 1
@@ -1176,7 +1202,7 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
   if (head - scannedTo > cfg.chunk * SCAN_CONCURRENCY) {
     const count = await stampCount(cfg.address, upstreams)
     spent += 1
-    const resumeAt = head - cfg.chunk
+    const resumeAt = tip - cfg.chunk
     if (count !== null && count === regions.length && resumeAt > cursor) {
       cursor = resumeAt
       scannedTo = resumeAt - 1
@@ -1185,10 +1211,12 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
   // Scan in concurrent batches. The batch advances `scannedTo` only as far as
   // its longest unbroken run of successes, so a failure mid-batch rewinds the
   // cursor to just before it rather than leaving a hole that nothing revisits.
-  scan: while (cursor <= head && spent < budget - 1 && Date.now() < deadline) {
+  /** Regions the chain no longer lists where we once found them. */
+  const gone = []
+  scan: while (cursor <= tip && spent < budget - 1 && Date.now() < deadline) {
     const windows = []
-    for (let i = 0; i < SCAN_CONCURRENCY && cursor <= head && spent < budget - 1; i++) {
-      const to = Math.min(cursor + cfg.chunk - 1, head)
+    for (let i = 0; i < SCAN_CONCURRENCY && cursor <= tip && spent < budget - 1; i++) {
+      const to = Math.min(cursor + cfg.chunk - 1, tip)
       windows.push({ from: cursor, to })
       spent += 1
       cursor = to + 1
@@ -1212,7 +1240,7 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
 
     for (let i = 0; i < windows.length; i++) {
       const res = responses[i]
-      const logs = res ? (await res.json())?.result : null
+      const logs = await rpcResult(res)
       if (!Array.isArray(logs)) {
         // Resume from this window next pass and drop the rest of the batch.
         cursor = windows[i].from
@@ -1225,14 +1253,40 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
         const region = decodePaintedLog(log)
         if (region) regions.push(region)
       }
+      const listed = new Set(logs.map((log) => `${log.transactionHash}:${parseInt(log.logIndex, 16)}`))
+      for (const r of regions) {
+        if (r.blockNumber >= windows[i].from && r.blockNumber <= windows[i].to && !listed.has(`${r.txHash}:${r.logIndex}`)) gone.push(r)
+      }
       scannedTo = windows[i].to
     }
+  }
+
+  // Dropped in a reorg, unless the node simply left them out: the contract's
+  // own count settles it. Paints newer than the scan count too, so this may
+  // take until a quiet moment, never the other way round.
+  if (gone.length) {
+    const count = await stampCount(cfg.address, upstreams)
+    spent += 1
+    if (count !== null && regions.length - gone.length >= count) {
+      for (const r of gone) regions.splice(regions.indexOf(r), 1)
+    }
+  }
+
+  // Two paints in one transaction: one ran inside the other, and the calldata
+  // is only the outer one's. Browsers read these from the chain.
+  const paintsIn = new Map()
+  for (const r of regions) paintsIn.set(r.txHash, (paintsIn.get(r.txHash) ?? 0) + 1)
+  for (const r of regions) {
+    if (paintsIn.get(r.txHash) < 2) continue
+    r.pixels = null
+    r.pixelsUnavailable = true
   }
 
   // Fill in pixel colours for regions that do not have them yet, newest first
   // so a fresh paint becomes renderable before an old backfill completes.
   const missing = regions.filter((r) => !r.pixels && !r.pixelsUnavailable)
   missing.sort((a, b) => b.blockNumber - a.blockNumber)
+  let stored = regions.reduce((n, r) => n + (r.pixels?.length ?? 0), 0)
   for (let i = 0; i < missing.length; i += SCAN_CONCURRENCY) {
     if (spent >= budget || Date.now() >= deadline) break
     const batch = missing.slice(i, i + SCAN_CONCURRENCY)
@@ -1244,7 +1298,7 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
     for (let j = 0; j < batch.length; j++) {
       const res = responses[j]
       if (!res) continue
-      const tx = (await res.json())?.result
+      const tx = await rpcResult(res)
       // The upstream doesn't have this transaction, now or any more. Ask again
       // on later runs before giving up on its colours.
       if (!tx) {
@@ -1257,8 +1311,11 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
       // fine, the frontend reads those from chain state. Marking it
       // unavailable stops us retrying it forever.
       const colors = regionPixels(batch[j], tx, chainId)
-      if (colors) batch[j].pixels = base64FromUint32(colors)
-      else batch[j].pixelsUnavailable = true
+      const pixels = colors && base64FromUint32(colors)
+      if (pixels && roomForPixels(batch[j], stored + pixels.length)) {
+        batch[j].pixels = pixels
+        stored += pixels.length
+      } else batch[j].pixelsUnavailable = true
     }
   }
 
@@ -1303,7 +1360,7 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
 
   regions.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex)
 
-  const complete = cursor > head
+  const complete = cursor > tip
   const payload = {
     chainId: Number(chainId),
     address: cfg.address,
@@ -1321,6 +1378,18 @@ async function advanceSnapshot(chainId, state, env, budget, deadline = Date.now(
     await env.SNAPSHOTS.put(`snapshot:${chainId}`, JSON.stringify(payload))
   }
   return spent
+}
+
+/**
+ * Whether a region's colours may still go in the snapshot, given how much it
+ * would then hold. A stamp stores its whole rectangle but pays only for what's
+ * opaque in it, so nearly empty ones are a cheap way to bloat what every
+ * visitor downloads: they get a smaller share. Left out, a region is read from
+ * the chain by the browser instead.
+ */
+function roomForPixels(region, total) {
+  const sparse = region.w * region.h > 256 && region.pixelsPainted * 8 < region.w * region.h
+  return total <= (sparse ? 2 : 12) * 1024 * 1024
 }
 
 /** The canvas's `stampCount()` at the latest block, or null on any failure.
@@ -1642,6 +1711,8 @@ const MAX_DRAFT_SIDE = 100
 const MAX_DRAFT_BODY = 60_000
 /** New drawings accepted per day, over everyone. A flood stops here. */
 const MAX_DRAFTS_PER_DAY = 500
+/** Of those, the most from one address. */
+const MAX_DRAFTS_PER_IP_DAY = 40
 /** New drawings per hour from one address. Held in memory only, so it
  *  resets with the isolate and is never stored. */
 const MAX_DRAFTS_PER_IP_HOUR = 20
@@ -1662,6 +1733,14 @@ async function ensureRoomsSchema(db) {
        )`,
     ),
     db.prepare('CREATE INDEX IF NOT EXISTS rooms_created ON rooms (created)'),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS room_makers (
+         day INTEGER NOT NULL,
+         who TEXT NOT NULL,
+         n INTEGER NOT NULL,
+         PRIMARY KEY (day, who)
+       )`,
+    ),
   ])
   roomsSchemaReady = true
 }
@@ -1726,6 +1805,23 @@ function draftRateLimited(ip) {
   return false
 }
 
+/**
+ * Count a new drawing toward its maker's day; false once that's used up. The
+ * address is kept only as a keyed hash that changes daily, and only for today.
+ */
+async function countMaker(db, from, now) {
+  if (!from) return true
+  const day = Math.floor(now / DAY)
+  const who = (await hmacHex(await storedKey(db, 'visitors'), `${day}|${from}`)).slice(0, 16)
+  const [, counted] = await db.batch([
+    db.prepare('DELETE FROM room_makers WHERE day < ?1').bind(day),
+    db
+      .prepare('INSERT INTO room_makers (day, who, n) VALUES (?1, ?2, 1) ON CONFLICT (day, who) DO UPDATE SET n = n + 1 RETURNING n')
+      .bind(day, who),
+  ])
+  return counted.results[0].n <= MAX_DRAFTS_PER_IP_DAY
+}
+
 /** A validated starting picture from a POST body, or null. */
 function parseDraft(body) {
   if (!body || typeof body.chain !== 'string' || !Object.hasOwn(CANVAS_BY_CHAIN, body.chain) || typeof body.px !== 'string') return null
@@ -1767,12 +1863,12 @@ async function createRoom(request, env) {
   if (!(request.headers.get('content-type') || '').startsWith('application/json')) {
     return draftJson({ error: 'expected json' }, 415)
   }
-  if (Number(request.headers.get('content-length')) > MAX_DRAFT_BODY) return draftJson({ error: 'too large' }, 413)
-  const text = await request.text()
-  if (text.length > MAX_DRAFT_BODY) return draftJson({ error: 'too large' }, 413)
+  const text = await readCapped(request, MAX_DRAFT_BODY)
+  if (text === null) return draftJson({ error: 'too large' }, 413)
   const draft = parseDraft(safeParse(text))
   if (!draft) return draftJson({ error: 'not a valid drawing' }, 400)
-  if (draftRateLimited(request.headers.get('cf-connecting-ip'))) {
+  const from = addressBlock(request.headers.get('cf-connecting-ip') ?? '')
+  if (draftRateLimited(from)) {
     return draftJson({ error: 'too many links for now, try again in an hour' }, 429)
   }
 
@@ -1780,7 +1876,9 @@ async function createRoom(request, env) {
   await ensureRoomsSchema(db)
   const now = Math.floor(Date.now() / 1000)
   const today = await db.prepare('SELECT COUNT(*) AS n FROM rooms WHERE created > ?1').bind(now - DAY).first()
-  if (today.n >= MAX_DRAFTS_PER_DAY) return draftJson({ error: 'too many links today, try again tomorrow' }, 429)
+  if (today.n >= MAX_DRAFTS_PER_DAY || !(await countMaker(db, from, now))) {
+    return draftJson({ error: 'too many links today, try again tomorrow' }, 429)
+  }
   const id = newRoomId()
   await db.batch([
     db.prepare('INSERT INTO rooms (id, chain, created) VALUES (?1, ?2, ?3)').bind(id, draft.chain, now),
@@ -1875,6 +1973,10 @@ async function handleDraftPage(request, url, env, id) {
 
 /** People in one room at once. */
 const ROOM_MAX_PEOPLE = 20
+/** Of those, the most from one address: a household or a table of friends. */
+const ROOM_MAX_PEOPLE_PER_IP = 8
+/** Messages refused for coming too fast before the connection is closed. */
+const ROOM_MAX_REFUSED = 200
 /** Messages a room takes in a day, over everyone in it; past this it's
  *  read-only until 00:00 UTC. */
 const ROOM_MSGS_PER_DAY = 4_000
@@ -2016,8 +2118,18 @@ export class DraftRoom extends DurableObject {
     return null
   }
 
+  /** Everyone who has joined, by their connections' notes. One that was turned
+   *  away or is closing has none or isn't open, and doesn't count. */
+  joined(except) {
+    return this.ctx
+      .getWebSockets()
+      .filter((ws) => ws !== except && ws.readyState === WebSocket.OPEN)
+      .map((ws) => ws.deserializeAttachment())
+      .filter((a) => a?.id)
+  }
+
   people(except) {
-    return this.ctx.getWebSockets().filter((ws) => ws !== except).length
+    return this.joined(except).length
   }
 
   broadcast(msg, except) {
@@ -2095,12 +2207,15 @@ export class DraftRoom extends DurableObject {
       if (!this.room) return new Response('not found', { status: 404 })
       const pair = new WebSocketPair()
       const [client, server] = Object.values(pair)
-      this.ctx.acceptWebSocket(server)
-      if (this.people() > ROOM_MAX_PEOPLE) {
+      const here = this.joined()
+      if (here.length >= ROOM_MAX_PEOPLE || (who && here.filter((a) => a.who === who).length >= ROOM_MAX_PEOPLE_PER_IP)) {
+        // Not handed to the room, so nothing it sends is ever read.
+        server.accept()
         server.send(JSON.stringify({ t: 'full' }))
         server.close(4429, 'full')
         return new Response(null, { status: 101, webSocket: client })
       }
+      this.ctx.acceptWebSocket(server)
       const id = newRoomId()
       server.serializeAttachment({ id, who })
       const p = []
@@ -2114,7 +2229,8 @@ export class DraftRoom extends DurableObject {
     return new Response('not found', { status: 404 })
   }
 
-  /** False once this connection or the room has used its allowance. */
+  /** 'ok', or why not: 'slow' (this connection is going too fast), 'flood' (and
+   *  has been for a while) or 'spent' (its share, or the room's, for today). */
   allow(ws, me) {
     const room = this.room
     const day = Math.floor(Date.now() / 86_400_000)
@@ -2124,35 +2240,46 @@ export class DraftRoom extends DurableObject {
       room.used = {}
     }
     const now = Date.now()
-    const b = this.buckets.get(me) ?? { tokens: ROOM_MSG_BURST, at: now }
-    b.tokens = Math.min(ROOM_MSG_BURST, b.tokens + ((now - b.at) / 1000) * ROOM_MSG_RATE)
+    const b = this.buckets.get(me) ?? { tokens: ROOM_MSG_BURST, at: now, refused: 0 }
+    const seconds = (now - b.at) / 1000
+    b.tokens = Math.min(ROOM_MSG_BURST, b.tokens + seconds * ROOM_MSG_RATE)
+    // Forgotten at one a second, and not by getting a message through.
+    b.refused = Math.max(0, b.refused - seconds)
     b.at = now
+    const refuse = (why) => (++b.refused > ROOM_MAX_REFUSED ? 'flood' : why)
     if (this.buckets.size > 200) this.buckets.clear()
     this.buckets.set(me, b)
-    if (b.tokens < 1) return false
+    if (b.tokens < 1) return refuse('slow')
     b.tokens -= 1
     // Only a message that gets through counts toward the day, and one address
     // can't use up everybody's share of it.
-    if (room.msgs >= ROOM_MSGS_PER_DAY) return false
+    if (room.msgs >= ROOM_MSGS_PER_DAY) return refuse('spent')
     const who = ws.deserializeAttachment()?.who
     if (who) {
       room.used ??= {}
       const used = room.used[who] ?? 0
-      if (used >= ROOM_MSGS_PER_IP_DAY) return false
+      if (used >= ROOM_MSGS_PER_IP_DAY) return refuse('spent')
       room.used[who] = used + 1
     }
     room.msgs++
-    return true
+    return 'ok'
   }
 
   async webSocketMessage(ws, message) {
     if (!this.room || typeof message !== 'string' || message.length > ROOM_MAX_MSG) return
     const att = ws.deserializeAttachment() ?? {}
     const me = att.id
+    if (!me) return
+    const verdict = this.allow(ws, me)
+    if (verdict === 'flood') {
+      ws.close(1008, 'too many messages')
+      return
+    }
     const msg = safeParse(message)
     if (!msg || typeof msg.t !== 'string') return
-    if (!this.allow(ws, me)) {
-      ws.send(JSON.stringify({ t: 'busy' }))
+    if (verdict !== 'ok') {
+      // "busy" makes the page read-only until tomorrow, so only when it's so.
+      if (verdict === 'spent') ws.send(JSON.stringify({ t: 'busy' }))
       // The refused change is undone on the sender's screen.
       if (msg.t === 'px' && Array.isArray(msg.p)) ws.send(JSON.stringify({ t: 'fix', p: this.current(msg.p) }))
       return
@@ -2372,21 +2499,21 @@ function readCookie(request, name) {
  * session at once. Read per request, not remembered, so that works straight
  * away.
  */
-let opsKeysReady = false
 async function opsSessionKey(env) {
-  const db = env.CLICKS
-  if (!db) return null
+  return env.CLICKS ? storedKey(env.CLICKS, 'session') : null
+}
+
+let opsKeysReady = false
+/** A random secret this Worker makes for itself and keeps in D1, by name. */
+async function storedKey(db, name) {
   if (!opsKeysReady) {
     await db.prepare('CREATE TABLE IF NOT EXISTS ops_keys (name TEXT PRIMARY KEY, value TEXT NOT NULL)').run()
     opsKeysReady = true
   }
-  const read = () => db.prepare("SELECT value FROM ops_keys WHERE name = 'session'").first('value')
+  const read = () => db.prepare('SELECT value FROM ops_keys WHERE name = ?1').bind(name).first('value')
   const existing = await read()
   if (existing) return existing
-  await db
-    .prepare("INSERT OR IGNORE INTO ops_keys (name, value) VALUES ('session', ?1)")
-    .bind(randomHex(32))
-    .run()
+  await db.prepare('INSERT OR IGNORE INTO ops_keys (name, value) VALUES (?1, ?2)').bind(name, randomHex(32)).run()
   return read()
 }
 
