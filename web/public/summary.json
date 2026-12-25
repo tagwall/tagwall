@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-25T08:36:31Z",
+  "generatedAt": "2026-12-25T16:14:35Z",
   "windowDays": 7,
   "minPixels": 100,
   "allChains": {
-    "chainCount": 5,
+    "chainCount": 6,
     "totalPaints": 0,
     "totalOverpaints": 0,
     "uniquePainters": 0,
@@ -81,7 +81,7 @@
       "chainId": 56,
       "chain": "BSC",
       "native": "BNB",
-      "caughtUp": true,
+      "caughtUp": false,
       "claimed": 1,
       "genesisClaimed": 1,
       "founderClaimed": 0,
@@ -105,7 +105,7 @@
       "chainId": 4663,
       "chain": "Robinhood",
       "native": "ETH",
-      "caughtUp": false,
+      "caughtUp": true,
       "claimed": 2,
       "genesisClaimed": 2,
       "founderClaimed": 0,
@@ -119,8 +119,8 @@
       "chain": "PulseChain",
       "chainId": 369,
       "native": "PLS",
-      "windowStartBlock": 28335325,
-      "windowEndBlock": 28395805,
+      "windowStartBlock": 28337989,
+      "windowEndBlock": 28398469,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -164,8 +164,8 @@
       "chain": "Ethereum",
       "chainId": 1,
       "native": "ETH",
-      "windowStartBlock": 26655830,
-      "windowEndBlock": 26706230,
+      "windowStartBlock": 26658095,
+      "windowEndBlock": 26708495,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -209,8 +209,8 @@
       "chain": "Base",
       "chainId": 8453,
       "native": "ETH",
-      "windowStartBlock": 74684973,
-      "windowEndBlock": 74987373,
+      "windowStartBlock": 74822559,
+      "windowEndBlock": 75124959,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -254,8 +254,8 @@
       "chain": "BSC",
       "chainId": 56,
       "native": "BNB",
-      "windowStartBlock": 140168171,
-      "windowEndBlock": 141377771,
+      "windowStartBlock": 140229289,
+      "windowEndBlock": 141438889,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
@@ -299,14 +299,59 @@
       "chain": "HyperEVM",
       "chainId": 999,
       "native": "HYPE",
-      "windowStartBlock": 54224611,
-      "windowEndBlock": 54829411,
+      "windowStartBlock": 54252587,
+      "windowEndBlock": 54857387,
       "paintCount": 0,
       "overpaintCount": 0,
       "uniquePainters": 0,
       "uniqueReferrers": 0,
       "gini": 0.0,
       "totalVolumeFormatted": "0.000000 HYPE",
+      "dailyActivity": [
+        {
+          "date": "2026-12-19",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-20",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-21",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-22",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-23",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-24",
+          "paints": 0
+        },
+        {
+          "date": "2026-12-25",
+          "paints": 0
+        }
+      ],
+      "biggestByPixels": null,
+      "biggestByPrice": null
+    },
+    {
+      "chain": "Robinhood",
+      "chainId": 4663,
+      "native": "ETH",
+      "windowStartBlock": 140436926,
+      "windowEndBlock": 146484926,
+      "paintCount": 0,
+      "overpaintCount": 0,
+      "uniquePainters": 0,
+      "uniqueReferrers": 0,
+      "gini": 0.0,
+      "totalVolumeFormatted": "0.000000 ETH",
       "dailyActivity": [
         {
           "date": "2026-12-19",
