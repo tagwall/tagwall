@@ -1,7 +1,7 @@
 {
   "1": {
     "count": 1,
-    "lastBlock": 26725286,
+    "lastBlock": 26727415,
     "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
@@ -10,7 +10,7 @@
   },
   "369": {
     "count": 4,
-    "lastBlock": 28418117,
+    "lastBlock": 28420595,
     "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
@@ -22,7 +22,7 @@
   },
   "4663": {
     "count": 2,
-    "lastBlock": 147992109,
+    "lastBlock": 148203935,
     "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
@@ -32,8 +32,8 @@
   },
   "56": {
     "count": 1,
-    "lastBlock": 141859989,
-    "lastScarcityDate": "2026-12-27",
+    "lastBlock": 141946573,
+    "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
       "0xf42d6249e370dbc647ab33d68b15aeca47be0fe9"
@@ -41,7 +41,7 @@
   },
   "8453": {
     "count": 1,
-    "lastBlock": 76139061,
+    "lastBlock": 76267751,
     "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
@@ -50,7 +50,7 @@
   },
   "999": {
     "count": 1,
-    "lastBlock": 55063587,
+    "lastBlock": 55089753,
     "lastScarcityDate": "2026-12-28",
     "milestonesFired": [],
     "painters": [
