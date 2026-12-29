@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useAccount } from 'wagmi'
 import { SOLANA_CHAIN_LABEL } from '../solana/cluster'
 import { formatEther } from 'viem'
 
@@ -9,6 +10,8 @@ import { useSolanaCanvas } from '../hooks/useSolanaCanvas'
 import { useAllChainsCoverage, type ChainCoverage } from '../hooks/useAllChainsCoverage'
 import { ReferrersLeaderboard } from '../components/ReferrersLeaderboard'
 import { OpsLinkClicks } from '../components/OpsLinkClicks'
+import { useConnectWallet } from '../hooks/useConnectWallet'
+import { shortenAddress } from '../lib/format'
 
 /**
  * /ops: operator cross-chain stats dashboard.
@@ -302,7 +305,77 @@ async function signOut() {
   window.location.reload()
 }
 
+/**
+ * Shows the dashboard only while the wallet that signed in is connected. The
+ * session cookie alone lasts a week, so without this the page stayed up after
+ * a disconnect or a switch to another wallet. Disconnecting here also ends
+ * the session.
+ */
 export default function OpsStatsPage() {
+  const { address, status } = useAccount()
+  const { connect } = useConnectWallet()
+  // undefined while asking, null when nobody is signed in.
+  const [operator, setOperator] = useState<string | null | undefined>(undefined)
+
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/ops/session', { cache: 'no-store' })
+      .then(async (res) => (res.ok ? ((await res.json()) as { address: string }).address : null))
+      .catch(() => null)
+      .then((a) => {
+        if (!cancelled) setOperator(a)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const allowed = !!operator && address?.toLowerCase() === operator
+  const wasAllowed = useRef(false)
+  useEffect(() => {
+    if (allowed) wasAllowed.current = true
+    else if (wasAllowed.current && status === 'disconnected') void signOut()
+  }, [allowed, status])
+
+  if (allowed) return <OpsDashboard />
+
+  const settling = operator === undefined || status === 'connecting' || status === 'reconnecting'
+  return (
+    <div className="shell-measure share-page ops-page">
+      <header className="share-page-header">
+        <h1>Operator stats</h1>
+        {settling ? (
+          <p>Checking your wallet.</p>
+        ) : !operator ? (
+          <p>
+            You're not signed in.{' '}
+            <button type="button" className="link-btn" onClick={() => window.location.reload()}>
+              Sign in
+            </button>
+          </p>
+        ) : (
+          <p>
+            {address
+              ? `This page is signed in with ${shortenAddress(operator)}, and another wallet is connected. Switch to that one in your wallet, or sign in again.`
+              : `Connect ${shortenAddress(operator)}, the wallet you signed in with, to see this page.`}{' '}
+            {!address && (
+              <>
+                <button type="button" className="link-btn" onClick={() => void connect()}>
+                  Connect
+                </button>{' '}
+              </>
+            )}
+            <button type="button" className="link-btn" onClick={signOut}>
+              {address ? 'Sign in again' : 'Sign out'}
+            </button>
+          </p>
+        )}
+      </header>
+    </div>
+  )
+}
+
+function OpsDashboard() {
   const live = useCrossChainLive()
   const [summary, setSummary] = useState<SummaryPayload | null>(null)
   const [sortKey, setSortKey] = useState<SortKey>('stampCount')

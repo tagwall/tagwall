@@ -198,6 +198,10 @@ export default {
     if (url.pathname === '/api/ops/logout') {
       return handleOpsLogout()
     }
+    if (url.pathname === '/api/ops/session') {
+      const address = await opsSessionAddress(request, env)
+      return address ? opsJson({ address }) : opsJson({ error: 'not signed in' }, 401)
+    }
     // wrangler.toml routes /ops here before the asset layer (run_worker_first).
     if (url.pathname === '/ops' || url.pathname.startsWith('/ops/')) {
       return handleOpsPage(request, env)
@@ -2452,6 +2456,8 @@ export class DraftRoom extends DurableObject {
  *                          -> { message }   message to sign, valid 5 minutes
  *   POST /api/ops/login    { message, signature } -> 204 + Set-Cookie
  *   POST /api/ops/logout   -> 204, clears the cookie
+ *   GET  /api/ops/session  -> { address }   who is signed in; the page shows
+ *                          itself only while that wallet is connected
  *
  * The nonce and the session are both HMAC'd with a key of their own (see
  * opsSessionKey), so neither has to be stored. Removing an address from
@@ -2703,7 +2709,14 @@ btn.onclick = async () => {
     const hex = '0x' + Array.from(new TextEncoder().encode(message), (b) => b.toString(16).padStart(2, '0')).join('')
     const signature = await eth.request({ method: 'personal_sign', params: [hex, account] })
     const res = await fetch('/api/ops/login', { method: 'POST', body: JSON.stringify({ message, signature }) })
-    if (res.status === 204) { say('Signed in.'); location.reload(); return }
+    if (res.status === 204) {
+      say('Signed in.')
+      // An earlier Disconnect on the site would keep the app from picking the
+      // wallet up again, and the page needs it connected.
+      for (const k of Object.keys(localStorage)) if (/^wagmi\\..+\\.disconnected$/.test(k)) localStorage.removeItem(k)
+      location.reload()
+      return
+    }
     const err = await res.json().catch(() => ({}))
     say(err.error || 'Sign-in failed (' + res.status + ').')
   } catch (e) {

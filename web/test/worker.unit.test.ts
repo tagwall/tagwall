@@ -362,6 +362,9 @@ describe('operator sign-in', () => {
     expect(res.status).toBe(204)
     const cookie = res.headers.get('set-cookie')!.split(';')[0]
     expect(await (await call('/ops', { headers: { cookie } })).text()).toBe('the app')
+    // The page asks who signed in, to compare with the connected wallet.
+    expect(await (await call('/api/ops/session', { headers: { cookie } })).json()).toEqual({ address: operator.address.toLowerCase() })
+    expect((await call('/api/ops/session')).status).toBe(401)
     // Dropping the key ends the session.
     db.exec('DELETE FROM ops_keys')
     expect((await call('/ops', { headers: { cookie } })).status).toBe(401)
