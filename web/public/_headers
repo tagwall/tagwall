@@ -5,20 +5,23 @@
 # https for a year. Mirror operators: drop it if your copy has to work over
 # plain http.
 #
-# The report-only policy blocks nothing yet, it only logs in the browser's
-# console. connect-src stays open to any https server because the RPC pool and
-# mirrors change; what matters for a wallet site is where scripts come from.
+# Scripts are blocked unless they come from this site or from Cloudflare's
+# visitor statistics: on a site where people connect wallets, that is the part
+# that matters. worker-src has to be said too, or it falls back to script-src
+# and loses blob:. The report-only policy covers the rest and only logs in the
+# browser's console. connect-src stays open to any https server because the RPC
+# pool and mirrors change.
 /*
   Strict-Transport-Security: max-age=31536000
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
-  Content-Security-Policy: base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'
+  Content-Security-Policy: script-src 'self' https://static.cloudflareinsights.com; worker-src 'self' blob:; base-uri 'self'; object-src 'none'; form-action 'self'; frame-ancestors 'self'
   Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' https: wss:; worker-src 'self' blob:; frame-src 'none'; base-uri 'self'; object-src 'none'; form-action 'self'
 
 # The embed view is made to be shown inside other sites.
 /embed
   ! Content-Security-Policy
-  Content-Security-Policy: base-uri 'self'; object-src 'none'; form-action 'self'
+  Content-Security-Policy: script-src 'self' https://static.cloudflareinsights.com; worker-src 'self' blob:; base-uri 'self'; object-src 'none'; form-action 'self'
 /embed/
   ! Content-Security-Policy
-  Content-Security-Policy: base-uri 'self'; object-src 'none'; form-action 'self'
+  Content-Security-Policy: script-src 'self' https://static.cloudflareinsights.com; worker-src 'self' blob:; base-uri 'self'; object-src 'none'; form-action 'self'
